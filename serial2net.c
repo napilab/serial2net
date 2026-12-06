@@ -1,73 +1,59 @@
-#if 1
 #define	__MODULE__	"SER2NET"
-#define	__IDENT__	"X.01-01"
-#define	__REV__		"01.01.00"
+#define	__IDENT__	"X.01-02"
+#define	__REV__		"01.02.00"
 
 /*
 **++
 **
 **  FACILITY: A yet another Linux driver to pass serial-like port over network
 **
-**  ENVIRONMENT: Linux
+**  ENVIRONMENT: Linux kernel
 **
-**  ABSTRACT: This is a trivial Linux driver implement serial-like device, pass all I/O as-is over TCP-connection to
-**	a remote "server". Remote server is a something like StarLet MODBUS TCP-to-RTU gateway or StarLet NET-to-SERIAL gateway.
+**  ABSTRACT: This is a trivial Linux driver which implements serial-like devices and passes all their I/O as-is
+**	over a TCP connection to a remote "server", like the StarLet MODBUS TCP-to-RTU gateway (RAW listener) or
+**	the StarLet NET-to-SERIAL gateway. In the hub mode the driver is the server: it listens and takes the connection.
 **
-**  DESCRIPTION: Main routine, read and process connfiguration, start workers.
+**  DESCRIPTION: The module: the parameters, the control device /dev/ser2net (a queue of the driver's messages),
+**	the devices /dev/ser2net00 .. /dev/ser2netNN and one network worker thread per device.
 **
-**  AUTHORS: Ruslan R. (The BadAss Sysman) Laishev
+**  AUTHORS: StarLet Squad and Ruslan R. Laishev (AKA: BadAss SysMan)
 **
 **  CREATION DATE:  13-JAN-2026
 **
 **
 **  USAGE:
 **
-**	$insmod ./serial2net.ko [p1=<value] [p2=<value] ...
+**	# insmod ./serial2net.ko [p1=<value>] [p2=<value>] ...
 **
-**		p_ser2net_max=<number>	-	A number of serial devices, p_ser2net_max=4 will create /dev/ser2net00 ... /dev/ser2net03
-**		p_ser2net_trace -		Enable extensible diagnostic output for debug and troubleshooting purpose
-**		p_ser2net_peer -		A coma-separated list of host:port pairs, should be corresponding to number of <ser2netXX> devices:
+**		p_ser2net_max=<number>	-	A number of serial devices (1-32, default 1), p_ser2net_max=4 will create
+**						/dev/ser2net00 ... /dev/ser2net03
+**		p_ser2net_trace=<0|1>	-	Print the parameters at load time to the kernel log (default 1)
+**		p_ser2net_peer=<list>	-	A comma-separated list of <IPv4>:<port> end-points, no spaces, one per device
+**						in the order of the devices, at most p_ser2net_max of them:
 **						"host1:port1,host2:port2,host3:port3"
 **							/dev/ser2net00 ---- host1:port1
 **								...
 **							/dev/ser2net02 ---- host3:port3
 **
-**		p_ser2net_tmo=<seconds> -	Dead connection detection (watchdog on unacknowledged data, keepalive), default 15, 0 - off
-**		p_ser2net_hub -			Switch driver to Hub\Server mode, in this case <p_ser2net_peer> defines  local end-points (TCP-listeners) to
-**						accept remote connections (0.0.0.0:<port> - all interfaces). One connection per device,
-**						a new connection replaces the current one.
+**		p_ser2net_tmo=<seconds>	-	Dead connection detection (a watchdog on unacknowledged data, keepalive),
+**						0-3600, default 15, 0 - the TCP defaults
+**		p_ser2net_hub=<0|1>	-	Switch driver to Hub\Server mode, in this case <p_ser2net_peer> defines local
+**						end-points (TCP-listeners) to accept remote connections (0.0.0.0:<port> - all
+**						interfaces). One connection per device, a new connection replaces the current one.
 **
-**  EXAMPLE: (Note that the driver is compiled with *debug* option)
+**  EXAMPLE:
 **
-	$ insmod ./serial2net.ko p_ser2net_max=2 p_ser2net_peer="127.0.0.1:8135,172.16.1.1:502"
-	$ dmesg
-	...
-	[13969.951537] [ 0x1b95 SER2NET\s_module_init:979] SER2NET Rev: X.00-01 Ruslan R. Laishev (AKA: BadAss Sysman, SysManOne), zator@yandex.ru
-	[13969.953000] [ 0x1b95 SER2NET\s_module_init:981] SER2NET : p_ser2net_trace = 1
-	[13969.953892] [ 0x1b95 SER2NET\s_module_init:982] SER2NET : p_ser2net_max = 2
-	[13969.954728] [ 0x1b95 SER2NET\s_module_init:983] SER2NET : p_ser2net_peer_nr = 2
-	[13969.955610] [ 0x1b95 SER2NET\s_module_init:987] SER2NET : p_ser2net_peer[i] = '127.0.0.1:8135'
-	[13969.956654] [ 0x1b95 SER2NET\s_module_init:1017] [00]: Peer: <127.0.0.1:8135>
-	[13969.957404] [ 0x1b95 SER2NET\s_module_init:987] SER2NET : p_ser2net_peer[i] = '172.16.1.1:502'
-	[13969.958320] [ 0x1b95 SER2NET\s_module_init:1017] [01]: Peer: <172.16.1.1:502>
-	[13969.959264] [ 0x1b95 SER2NET\s_ser2net_ctxs_init:964] Created ser2net context for <ser2net00>, ser2net: 00000000605eec2b, task: 00000000535a117e
-	[13969.960179] [ 0x1b96 SER2NET\s_network_proc:559] <ser2net00>: kernel_connect(127.0.0.1:8135)->-111, retry after 3 seconds ...
-	[13969.960594] [ 0x1b95 SER2NET\s_ser2net_ctxs_init:964] Created ser2net context for <ser2net01>, ser2net: 000000009bdfbb18, task: 0000000009ba6068
-	[13969.964263] [ 0x1b95 SER2NET\s_module_init:1034] 2 contexts is initialized
-	[13973.162262] [ 0x1b96 SER2NET\s_network_proc:559] <ser2net00>: kernel_connect(127.0.0.1:8135)->-111, retry after 3 seconds ...
-
-
-	$ root@devuan4-sysman:/sysman/Works/DOK/serial2net# tail -f /dev/ser2net
-	[33524.000452] [0x4124 #00000001 SER2NET\s_ser2net$ctl_init:474] Control device is initialized
-	[33524.000452] [0x4125 #00000002 SER2NET\s_network_proc:523] <ser2net00>: Remote link: 127.0.0.1:8135 --- worker thread is started
-	[33524.000452] [0x4125 #00000003 SER2NET\s_network_proc:554] <ser2net00>: Connecting to: 127.0.0.1:8135 ...
-	[33524.000455] [0x4126 #00000004 SER2NET\s_network_proc:523] <ser2net01>: Remote link: 172.16.1.1:502 --- worker thread is started
-	[33524.000456] [0x4126 #00000005 SER2NET\s_network_proc:554] <ser2net01>: Connecting to: 172.16.1.1:502 ...
-	[33527.000647] [0x4125 #00000006 SER2NET\s_network_proc:554] <ser2net00>: Connecting to: 127.0.0.1:8135 ...
-	[33530.000713] [0x4125 #00000007 SER2NET\s_network_proc:554] <ser2net00>: Connecting to: 127.0.0.1:8135 ...
-	[33533.000781] [0x4125 #00000008 SER2NET\s_network_proc:554] <ser2net00>: Connecting to: 127.0.0.1:8135 ...
-	[33536.000856] [0x4125 #00000009 SER2NET\s_network_proc:554] <ser2net00>: Connecting to: 127.0.0.1:8135 ...
-	[33539.000924] [0x4125 #0000000a SER2NET\s_network_proc:554] <ser2net00>: Connecting to: 127.0.0.1:8135 ...
+**	# insmod ./serial2net.ko p_ser2net_max=2 p_ser2net_peer="127.0.0.1:8135,172.16.1.1:502"
+**	# dmesg
+**	[186795.162045] [ 0xa4f3 SER2NET\s_module_init:...] SER2NET Rev: X.01-02 Ruslan R. Laishev (AKA: BadAss SysMan, SysManOne), ...
+**	[186795.168464] [ 0xa4f3 SER2NET\s_ser2net_ctxs_init:...] Created ser2net context for <ser2net00>, ser2net: ..., task: ...
+**	[186795.170852] [ 0xa4f3 SER2NET\s_ser2net_ctxs_init:...] Created ser2net context for <ser2net01>, ser2net: ..., task: ...
+**	[186795.173829] [ 0xa4f3 SER2NET\s_module_init:...] 2 contexts is initialized
+**
+**	# cat /dev/ser2net
+**	[186795.000452] [0xa4f6 #00000002 SER2NET\s_network_proc:...] <ser2net00>: Remote link: 127.0.0.1:8135 --- worker thread is started
+**	[186795.000452] [0xa4f6 #00000004 SER2NET\s_network_proc:...] <ser2net00>: Connecting to: 127.0.0.1:8135 ...
+**	[186795.000455] [0xa4f6 #00000005 SER2NET\s_network_proc:...] <ser2net00>: kernel_connect(127.0.0.1:8135)->-111, retry after 3 seconds ...
 **
 **
 **  MODIFICATION HISTORY:
@@ -128,32 +114,42 @@
 **				written by both sides, a full ring could look empty (4 KB lost). Now free-running <head>/<tail> with
 **				acquire/release, no flag; the worker takes both pieces of a wrap from one look (s_iobuf_getdata2()).
 **
+**	 7-DEC-2026	RRL	X.01-02 / REV: 01.02.00 - The messages of the load-time checks (X.01-01) name the bad value
+**				(the end-point and its port); fewer end-points in p_ser2net_peer than devices is a warning.
+**				A style pass, no other change of the behavior: a routine header for every routine; the dead code is
+**				removed (the #if 1/#if 0 blocks, the commented-out lines, the never used s_default_termios, the
+**				$TRACE-less variant of the macros and its #pragma message, the unused $SHOW_* macros, the duplicated
+**				and the unused includes); s_logent_cache, s_logent_list_lock and s_ser2net$ctl_ops are static as their
+**				prefix says; $PUTMSG formats are checked by the compiler (__printf), %ld for size_t is %zu;
+**				MODULE_PARM_DESC() named parameters that do not exist (p_serial2net_*), so "modinfo" showed no
+**				description of the real ones, and the texts did not match the code; MODULE_VERSION(); typos.
 **
 **--
 */
 #include	<linux/init.h>
 #include	<linux/module.h>
 #include	<linux/kernel.h>
+#include	<linux/kthread.h>
 #include	<linux/cdev.h>
+#include	<linux/device.h>
 #include	<linux/uaccess.h>
 #include	<linux/mutex.h>
 #include	<linux/wait.h>
+#include	<linux/poll.h>
 #include	<linux/ioctl.h>
 #include	<linux/errno.h>
 #include	<linux/list.h>
 #include	<linux/miscdevice.h>
 #include	<linux/net.h>
 #include	<linux/in.h>
+#include	<linux/inet.h>
 #include	<linux/socket.h>
 #include	<linux/slab.h>
 #include	<linux/mempool.h>
-#include	<linux/kref.h>
 #include	<linux/spinlock.h>
 #include	<linux/tcp.h>
 #include	<linux/sockptr.h>
 #include	<net/tcp.h>
-#include	<linux/in.h>
-#include	<linux/inet.h>
 #include	<linux/termios.h>
 #include	<linux/tty.h>
 
@@ -163,25 +159,29 @@
 
 
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("A yet anoteher driver to pass serial I/O over network");
+MODULE_DESCRIPTION("A yet another driver to pass serial I/O over network");
+MODULE_VERSION(__IDENT__);
 
 static const char s_author_desc [] =  "Ruslan R. Laishev (AKA: BadAss SysMan, SysManOne), zator@yandex.ru";
 MODULE_AUTHOR("Ruslan R. Laishev (AKA: BadAss SysMan, SysManOne), zator@yandex.ru");
 
 
+/*
+ * The module parameters: the names (p_*) are the user interface of insmod/modprobe, they are not renamed
+ */
 static int p_ser2net_trace = 1;
 module_param( p_ser2net_trace, int, S_IRUGO | S_IWUSR);
-MODULE_PARM_DESC(p_serial2net_trace, "Extensible diagnostic output ([0] = Disabled, 1 = Enabled)");
+MODULE_PARM_DESC(p_ser2net_trace, "Print the parameters to the kernel log at load time (0 = Disabled, [1] = Enabled)");
 
 static int p_ser2net_max = 1;
 module_param( p_ser2net_max, int, S_IRUGO);						/* Read-only: the tables are built at load */
-MODULE_PARM_DESC(p_serial2net_max, "A number of preallocated serial devices (1-32)");
+MODULE_PARM_DESC(p_ser2net_max, "A number of serial devices /dev/ser2net00.. (1-32, [1])");
 
 
 static int p_ser2net_peer_nr = 0;							/* A number of array's elements */
 static char *p_ser2net_peer[SER2NET$K_MAXDEV];
 module_param_array(p_ser2net_peer, charp, &p_ser2net_peer_nr,  S_IRUGO);	/* Comma separated list of IP:port pairs */
-MODULE_PARM_DESC(p_serial2net_peer, "A comma-separated list of remote peers (eg: 127.0.0.1:8135,172.16.1.1:502)");
+MODULE_PARM_DESC(p_ser2net_peer, "A comma-separated list of <IPv4>:<port> end-points, one per device (eg: 127.0.0.1:8135,172.16.1.1:502)");
 
 
 static int p_ser2net_tmo = SER2NET$K_DEFTMO;
@@ -190,69 +190,43 @@ MODULE_PARM_DESC(p_ser2net_tmo, "Seconds without an acknowledgement or keepalive
 
 static int p_ser2net_hub = 0;
 module_param( p_ser2net_hub, int, S_IRUGO);						/* Read-only: the tables are built at load */
-MODULE_PARM_DESC(p_serial2net_hub, "Switch drive in Hub\\Server mode");
+MODULE_PARM_DESC(p_ser2net_hub, "Hub\\Server mode: listen on the end-points of p_ser2net_peer ([0] = Disabled, 1 = Enabled)");
 
 
 
-#ifndef	_DEBUG
-	#define	_DEBUG	1
-#endif
-
-#ifdef	_DEBUG				/* A macros to performs extensive debug output */
-	#pragma	message		"$TRACE macro is defined!"
-
+/*
+ * The messages of the module:
+ *	$TRACE	- printk(KERN_DEBUG), only if p_ser2net_trace is not zero
+ *	$LOG	- printk() with the given level
+ *	$PUTMSG	- a message into the queue of /dev/ser2net (see s_ser2net$ctl_putmsg())
+ */
 #define $TRACE(fmt, ...)	do { if (p_ser2net_trace) printk(KERN_DEBUG  "[ %#x " __MODULE__ "\\%s:%d] " fmt "\n", current->tgid, __FUNCTION__,  __LINE__ , ## __VA_ARGS__); } while (0)
 #define $LOG(lvl, fmt, ...)	do { printk(lvl  "[ %#x " __MODULE__ "\\%s:%d] " fmt "\n", current->tgid, __FUNCTION__,  __LINE__ , ## __VA_ARGS__); } while (0)
 #define $PUTMSG(fmt, ...)	s_ser2net$ctl_putmsg(fmt "\n", __FUNCTION__,  __LINE__ , ## __VA_ARGS__)
-#else
-	#define	$TRACE(fmt, ...)	{}
-	#define $LOG(lvl, fmt, ...)	{ printk(lvl  "[ %#x " __MODULE__ "] " fmt "\n", current->tgid, ## __VA_ARGS__); }
-	#define $PUTMSG(fmt, ...)	{}
-#endif
 
 #define $SHOW_PARM(name, value, format) $TRACE(__MODULE__ " : " #name " = " format, (value))
-#define $SHOW_PTR(var)                  $SHOW_PARM(var, var, "%p")
-#define $SHOW_XL(var)			$SHOW_PARM(var, var, "%#x")
-#define $SHOW_STR(var)                  $SHOW_PARM(var, (var ? var : "UNDEF(NULL)"), "'%s'")
-#define $SHOW_INT(var)                  $SHOW_PARM(var, ((int) var), "%d")
-#define $SHOW_UINT(var)                 $SHOW_PARM(var, ((unsigned) var), "%u")
-#define $SHOW_ULL(var)                  $SHOW_PARM(var, ((unsigned long long) var), "%llu")
-#define $SHOW_UNSIGNED(var)             $SHOW_PARM(var, var, "0x%08x")
-#define $SHOW_BOOL(var)                 $SHOW_PARM(var, (var ? "ENABLED(TRUE)" : "DISABLED(FALSE)"), "%s");
+#define $SHOW_INT(var)			$SHOW_PARM(var, ((int) var), "%d")
 
 
 
 static SER2NET$CTX	s_ser2net_ctxs [ SER2NET$K_MAXDEV ] = {0};			/* Global table for SERIAL2NET contexts */
 static struct class	*s_class;
-/*
- * The ioctl() implementation to performs control functions.
- *	example on user level:
- *	struct {
- *		char	len,
- *		char	key[32];
- *		} lkey;
- *
- *
- *	fd = open("dev/ser2net");
- *	ioctl(fd, SER2NET$K_GETSTAT, &lkey);
- *	close(fd);
- *
- */
-#define	SER2NET$K_CTLDEV	"ser2net"						/* Pseudo-device to accept IOCTL control requests */
-static struct miscdevice s_ser2net$ctl;							/* Pseudo-device to accept IOCTL control requests */
+
+#define	SER2NET$K_CTLDEV	"ser2net"						/* Pseudo-device with the message queue */
+static struct miscdevice s_ser2net$ctl;							/* --//-- */
 
 
 
 
-/* /dev/ser2net$ctl
+/* /dev/ser2net: the queue of the driver's messages
  * ------------------------------------------------------------------------------------------------------------------------------------------------------
  */
-#define		LOGENT$SZ_MSG		256
-#define		LOGENT$SZ_DEFENT_NR	132
-#define		LOGENT$MAX_NR		4096
+#define		LOGENT$SZ_MSG		256						/* The maximum of a message, octets */
+#define		LOGENT$SZ_DEFENT_NR	132						/* The minimum of the preallocated entries of the pool */
+#define		LOGENT$MAX_NR		4096						/* The maximum of the messages in the queue */
 static LIST_HEAD(s_logent_list);							/* A list of log messages */
-static atomic64_t	s_logent_list_nr;						/* A number of entries in the <s_logent_listlist> */
-DEFINE_SPINLOCK(s_logent_list_lock);							/* A spinlock to coordinate access to the <s_logent_list> */
+static atomic64_t	s_logent_list_nr;						/* A number of entries in the <s_logent_list> */
+static DEFINE_SPINLOCK(s_logent_list_lock);						/* A spinlock to coordinate access to the <s_logent_list> */
 
 
 typedef struct	logent_t {
@@ -262,31 +236,33 @@ typedef struct	logent_t {
 			char	text[LOGENT$SZ_MSG + 8];
 } LOGENT;
 
-struct kmem_cache	*s_logent_cache;
+static struct kmem_cache	*s_logent_cache;
 static mempool_t	*s_logent_pool;
 
 
 /*
- *   DESCRIPTION: Create a SLAB and linked cache for LOGENT chunks
+ *   DESCRIPTION: Create a SLAB cache for the LOGENT entries and a memory pool over it
  *
  *   INPUTS:
- *	a_defent_nr:	A default number for prealocated entries
- *	a_entsz:	A size of meory chunk for LOGNET
+ *	a_defent_nr:	A minimum number of preallocated entries of the pool
+ *	a_entsz:	A size of the memory chunk for a LOGENT
  *
- *   IMPLICITE OUTPUTS:
+ *   OUTPUTS:
+ *	NONE
+ *
+ *   IMPLICIT OUTPUTS:
  *	s_logent_cache
  *	s_logent_pool
  *
  *   RETURNS:
  *	0:	SUCCESS
- *	<errno>
+ *	-ENOMEM
  */
 static int	s_cre_logent_slab	(
 				int	a_defent_nr,
 				size_t	a_entsz
 					)
 {
-
 	if ( !(s_logent_cache = kmem_cache_create( "LOG Msgs", a_entsz, 0, SLAB_HWCACHE_ALIGN | SLAB_CONSISTENCY_CHECKS, NULL)) )
 		{
 		$LOG(KERN_ERR, "kmem_cache_create() failed");
@@ -297,7 +273,7 @@ static int	s_cre_logent_slab	(
 		{
 		kmem_cache_destroy(s_logent_cache);
 
-		$LOG(KERN_ERR, "mempool_init_slab_pool() failed");
+		$LOG(KERN_ERR, "mempool_create_slab_pool() failed");
 		return	-ENOMEM;
 		}
 
@@ -305,19 +281,21 @@ static int	s_cre_logent_slab	(
 }
 
 /*
- *   DESCRIPTION: Delate SLAB and cache
+ *   DESCRIPTION: Free the messages left in the queue, delete the memory pool and the SLAB cache
  *
- *   IMPLICITE INPUTS:
+ *   INPUTS:
+ *	NONE
+ *
+ *   IMPLICIT INPUTS:
+ *	s_logent_list
  *	s_logent_cache
  *	s_logent_pool
  *
- *   IMPLICITE OUTPUTS:
- *	s_logent_cache
- *	s_logent_pool
+ *   OUTPUTS:
+ *	NONE
  *
  *   RETURNS:
- *	0:	SUCCESS
- *	<errno>
+ *	NONE
  */
 static void	s_del_logent_slab	(void)
 {
@@ -335,45 +313,45 @@ LOGENT	*l_logent, *l_tmp;
 }
 
 /*
- *   DESCRIPTION: Get memory chunk from cache for a new LOGENT,
- *	initialize link field.
+ *   DESCRIPTION: Get a zeroed memory chunk from the SLAB cache for a new LOGENT, initialize its link field
+ *
+ *   INPUTS:
+ *	NONE
  *
  *   OUTPUTS:
- *	a_logent:	A new memory chunkc for LOGENT
+ *	a_logent:	A new LOGENT
  *
  *   RETURNS:
  *	0:	SUCCESS
- *	<errno>
+ *	-ENOMEM
  */
-
 static inline int	s_get_logent (
 			LOGENT		**a_logent
 			)
 {
-	/* Get from memory pool */
 	if ( !(*a_logent = kmem_cache_zalloc(s_logent_cache, GFP_KERNEL)) )
 		{
 		$LOG(KERN_ERR, "Error allocation memory for LOGENT");
 		return	-ENOMEM;
 		}
 
-
-
 	INIT_LIST_HEAD(&(*a_logent)->link);
+
 	return	0;
 }
 
 /*
- *   DESCRIPTION: Return memory chunk for LOGENT to SLAB\cache.
+ *   DESCRIPTION: Return the memory chunk of a LOGENT to the SLAB cache
  *
  *   INPUTS:
- *	a_logent:	A LOGENT's chunk to be rtealized
+ *	a_logent:	A LOGENT to be released
+ *
+ *   OUTPUTS:
+ *	NONE
  *
  *   RETURNS:
  *	NONE
  */
-
-
 static inline void	s_free_logent (
 		LOGENT		*a_logent
 			)
@@ -382,27 +360,31 @@ static inline void	s_free_logent (
 }
 
 /*
- *  DESCRIPTION: An utility routine to put formated message string into the single linked list.
- *	Allocate SLAB chunk from pool, format message into the chunk's text area, add the
- *	entry at the tail of list.
+ *  DESCRIPTION: Put a formatted message at the tail of the queue of /dev/ser2net: allocate an entry, put the prefix
+ *	(a timestamp, the PID, a sequence number, the routine and the line) and the message into its text area.
+ *	When the queue already holds LOGENT$MAX_NR messages (nobody reads it), the new message is dropped.
+ *	Process context only (GFP_KERNEL, a spinlock without disabling BH).
  *
- *	An example of message (has been got with cat /dev/bmf0 ) :
- *	1594114400.424 [__bmf_create_filter:574] [0x4309d804ac70]Start filter for 52 f6 5c f0 ff c7 1b d4-da 86 b2 e2 67 eb e2 62
+ *	An example of message:
+ *	[186795.000455] [0xa4f6 #00000005 SER2NET\s_network_proc:1036] <ser2net00>: Connecting to: 127.0.0.1:8135 ...
  *
- *  IMPLICITE INPUTS:
+ *  INPUTS:
+ *	a_fmt:		A printk-like format of the message
+ *	a_func:		The name of the calling routine
+ *	a_line:		The line of the call
+ *	...:		The arguments of <a_fmt>
  *
+ *  OUTPUTS:
+ *	NONE
  *
- *  IMPLICITE OUTPUTS:
- *	g_bmf0_mlist_nr
- *	g_bmf0_mlist
+ *  IMPLICIT OUTPUTS:
+ *	s_logent_list
+ *	s_logent_list_nr
  *
  *  RETURNS:
- *	VMK API status code
+ *	NONE
  */
-/* [13969.959264] [ 0x1b95 SER2NET\s_ser2net_ctxs_init:964] Created ser2net context for <ser2net00>, ser2net: 00000000605eec2b, task: 00000000535a117e */
-/* printk(KERN_DEBUG  "[ %#x " __MODULE__ "\\%s:%d] " fmt "\n", current->tgid, __FUNCTION__,  __LINE__ , ## __VA_ARGS__); } while (0) */
-
-static inline void	s_ser2net$ctl_putmsg(
+static __printf(1, 4) void	s_ser2net$ctl_putmsg(
 		const char	*a_fmt,
 		const char	*a_func,
 			int	a_line,
@@ -410,7 +392,7 @@ static inline void	s_ser2net$ctl_putmsg(
 			)
 {
 int	l_rc;
-va_list a_arglist;
+va_list l_arglist;
 LOGENT	*l_logent;
 const char	l_lfmt [] = {"[%05lld.%06ld] [%#4x #%08llx " __MODULE__ "\\%s:%d] "};
 static	atomic64_t	l_seq;
@@ -427,22 +409,21 @@ static	atomic64_t	l_seq;
 
 
 	/*
-	 * To ignore follow unix shit!!!
-	 * /sysman/Works/DOK/serial2net/serial2net.c:252: warning: format ‘%llx’ expects argument of type ‘long long unsigned int’, but argument 7 has type ‘atomic64_t’ [-Wformat=]
+	 * <l_seq> (atomic64_t, a structure of one 64-bit counter) is given to %llx as it is: silence -Wformat for it
 	 */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wformat"
 	l_logent->len  = scnprintf(l_logent->text, LOGENT$SZ_MSG, l_lfmt, l_logent->ts.tv_sec, l_logent->ts.tv_nsec/(1024*1024),
-				  current->tgid, l_seq, a_func, a_line);
+					current->tgid, l_seq, a_func, a_line);
 
 #pragma GCC diagnostic pop
 
 	l_logent->len = min(l_logent->len, LOGENT$SZ_MSG);
 
 	/* Format a variable part of the message */
-	va_start (a_arglist, a_line);
-	l_logent->len  += vscnprintf(l_logent->text + l_logent->len, LOGENT$SZ_MSG - l_logent->len, a_fmt, a_arglist);
-	va_end (a_arglist);
+	va_start (l_arglist, a_line);
+	l_logent->len  += vscnprintf(l_logent->text + l_logent->len, LOGENT$SZ_MSG - l_logent->len, a_fmt, l_arglist);
+	va_end (l_arglist);
 
 	l_logent->len = min(l_logent->len, LOGENT$SZ_MSG);
 
@@ -454,18 +435,76 @@ static	atomic64_t	l_seq;
 	return;
 }
 
-static	int s_ser2net$ctl_open(struct inode *a_inode, struct file *a_filp)
+/*
+ *   DESCRIPTION: open() of /dev/ser2net: nothing to do
+ *
+ *   INPUTS:
+ *	a_inode:	The inode of the device
+ *	a_filp:		The file
+ *
+ *   OUTPUTS:
+ *	NONE
+ *
+ *   RETURNS:
+ *	0
+ */
+static	int s_ser2net$ctl_open (
+		struct inode	*a_inode,
+		struct file	*a_filp
+			)
 {
 	return	0;
 }
 
-static	int s_ser2net$ctl_release(struct inode *a_inode, struct file *a_filp)
+/*
+ *   DESCRIPTION: close() of /dev/ser2net: nothing to do
+ *
+ *   INPUTS:
+ *	a_inode:	The inode of the device
+ *	a_filp:		The file
+ *
+ *   OUTPUTS:
+ *	NONE
+ *
+ *   RETURNS:
+ *	0
+ */
+static	int s_ser2net$ctl_release (
+		struct inode	*a_inode,
+		struct file	*a_filp
+			)
 {
 	return	0;
 }
 
 
-static	ssize_t s_ser2net$ctl_read(struct file *a_filp, char __user *a_outbuf, size_t a_outsz, loff_t *a_loff)
+/*
+ *   DESCRIPTION: read() of /dev/ser2net: take the first message from the queue (the message is removed from the queue).
+ *	One message per call. The file position is set to the length of the message returned; a call whose room left
+ *	(<a_outsz> - *<a_loff>) is less than LOGENT$SZ_MSG returns an end-of-file and the position starts from 0 again.
+ *
+ *   INPUTS:
+ *	a_filp:		The file
+ *	a_outbuf:	A user buffer for the message
+ *	a_outsz:	The size of the buffer, at least LOGENT$SZ_MSG
+ *	a_loff:		The file position
+ *
+ *   OUTPUTS:
+ *	a_outbuf:	The message, not NUL-terminated, it ends with a new line
+ *	a_loff:		The new file position
+ *
+ *   RETURNS:
+ *	> 0:		The length of the message
+ *	0:		The queue is empty, or end-of-file (see above)
+ *	-ENOMEM:	The buffer is smaller than LOGENT$SZ_MSG
+ *	-ENOSPC:	copy_to_user() failed, the message is lost
+ */
+static	ssize_t s_ser2net$ctl_read (
+		struct file	*a_filp,
+		char __user	*a_outbuf,
+			size_t	a_outsz,
+			loff_t	*a_loff
+			)
 {
 LOGENT	*l_logent;
 int	l_rc, l_len;
@@ -482,7 +521,7 @@ char	l_buf[LOGENT$SZ_MSG + 32];
 
 	if ( list_empty(&s_logent_list) )
 		return	spin_unlock(&s_logent_list_lock),
-			0;							/* Noging to do */
+			0;							/* Nothing to do */
 
 
 	l_logent = list_first_entry(&s_logent_list,  LOGENT, link);
@@ -501,9 +540,9 @@ char	l_buf[LOGENT$SZ_MSG + 32];
 
 	if ( l_rc >= 0 )
 		{
-		/* To resolve:
-		 * usercopy: Kernel memory exposure attempt detected from SLUB object 'xfrm_dst' (offset 36, size 95)!
-		 * we copy firstly a log message to local buffer and after that copy to target
+		/*
+		 * Copy the message to a local buffer first, then to the user: with a hardened usercopy kernel a copy
+		 * straight from the SLAB object was refused ("usercopy: Kernel memory exposure attempt detected ...")
 		 */
 		memcpy(l_buf, l_logent->text, l_len);
 		if ( (l_rc = copy_to_user(a_outbuf, l_buf, l_len)) )
@@ -518,17 +557,18 @@ char	l_buf[LOGENT$SZ_MSG + 32];
 
 
 /*
- *   DESCRIPTION: Handling IOCTL request to the /dev/bmf0 character device;
- *	performs controlling functions by handling of the I/O CTL Request.
+ *   DESCRIPTION: ioctl() of /dev/ser2net: no control request is implemented (see SER2NET$K_CTL_* in serial2net.h)
  *
  *   INPUTS:
- *	{tbs}
+ *	a_fp:		The file
+ *	a_cmd:		The request code
+ *	a_arg:		The argument of the request
  *
  *   OUTPUTS:
- *	{tbs}
+ *	NONE
  *
  *   RETURNS:
- *	VMK API status code
+ *	-EOPNOTSUPP
  */
 static long	s_ser2net$ctl_ioctl(
 		struct file *	a_fp,
@@ -536,37 +576,53 @@ static long	s_ser2net$ctl_ioctl(
 		unsigned long	a_arg
 			)
 {
-#if 0
-unsigned char *l_argp, *l_cp;
-unsigned l_rc, l_opcode = _IOC_NR(a_cmd);
-
-	$TRACE("fp = %p, cmd = %#x, arg = %#lx, opcode = %#x", a_fp, a_cmd, a_arg, l_opcode);
-
-	switch (l_opcode)
-		{
-		case	SER2NET$K_CTL_TRACE:
-			p_ser2net_trace = (a_arg == 0);
-			$LOG(KERN_NOTICE, "arg = %lu, set TRACE mode to = %s", a_arg, p_ser2net_trace ? "ON" : "OFF");
-			return	0;
-
-		case	SER2NET$K_CTL_GETINFO:
-			return	0;
-
-		}
-
-	$LOG(KERN_NOTICE, "Illegal or illformed IOCTL request = %#x, arg = %#x", a_cmd, (unsigned int) a_arg);
-#endif
 	return	-EOPNOTSUPP;
 }
 
 
-
-static	ssize_t s_ser2net$ctl_write(struct file *a_filp, const char __user *a__user, size_t a_size, loff_t *a_loff)
+/*
+ *   DESCRIPTION: write() of /dev/ser2net: not supported
+ *
+ *   INPUTS:
+ *	a_filp:		The file
+ *	a_buf:		A user buffer
+ *	a_size:		Its size
+ *	a_loff:		The file position
+ *
+ *   OUTPUTS:
+ *	NONE
+ *
+ *   RETURNS:
+ *	-ENOTSUPP
+ */
+static	ssize_t s_ser2net$ctl_write (
+		struct file	*a_filp,
+	const char __user	*a_buf,
+		size_t		a_size,
+		loff_t		*a_loff
+			)
 {
 	return	-ENOTSUPP;
 }
 
-static	__poll_t s_ser2net$ctl_poll(struct file *a_filp, struct poll_table_struct *a_ptbl)
+/*
+ *   DESCRIPTION: poll() of /dev/ser2net: tell if there is a message in the queue
+ *
+ *   INPUTS:
+ *	a_filp:		The file
+ *	a_ptbl:		The poll table
+ *
+ *   OUTPUTS:
+ *	NONE
+ *
+ *   RETURNS:
+ *	POLLIN:		There is a message
+ *	0:		The queue is empty
+ */
+static	__poll_t s_ser2net$ctl_poll (
+		struct file		*a_filp,
+		struct poll_table_struct *a_ptbl
+			)
 {
 int	l_rc;
 
@@ -578,20 +634,10 @@ int	l_rc;
 }
 
 
-
-
-
-
-
-
-
 /*
- * Device Function Table for the character-like device (/dev/bmf0) is supposed to be used to
- * performs monitoring and control actions by using IOCTL calls and normal I/O like:
- *	$ cat /dev/bmf0 <ENTER>
- *
+ * The file operations of /dev/ser2net: "cat /dev/ser2net" takes the messages of the driver
  */
-static const struct file_operations s_ser2net$ctl_ops =
+static const struct file_operations	s_ser2net$ctl_ops =
 {
 		.owner	= THIS_MODULE,					/* An open /dev/ser2net holds the module */
 	.unlocked_ioctl = s_ser2net$ctl_ioctl,
@@ -603,8 +649,25 @@ static const struct file_operations s_ser2net$ctl_ops =
 };
 
 
-
-static  int s_ser2net$ctl_init(void)
+/*
+ *   DESCRIPTION: Create the message queue and register /dev/ser2net (a misc device)
+ *
+ *   INPUTS:
+ *	NONE
+ *
+ *   IMPLICIT OUTPUTS:
+ *	s_ser2net$ctl
+ *	s_logent_cache
+ *	s_logent_pool
+ *
+ *   OUTPUTS:
+ *	NONE
+ *
+ *   RETURNS:
+ *	0:	SUCCESS
+ *	<errno>
+ */
+static  int s_ser2net$ctl_init (void)
 {
 int	l_rc;
 
@@ -612,7 +675,6 @@ int	l_rc;
 		return	l_rc;
 
 
-	/* Initialize a stuff to handling control function */
 	s_ser2net$ctl.minor = MISC_DYNAMIC_MINOR;
 	s_ser2net$ctl.name = SER2NET$K_CTLDEV;
 	s_ser2net$ctl.fops = &s_ser2net$ctl_ops;
@@ -620,7 +682,7 @@ int	l_rc;
 	if ( (l_rc  = misc_register(&s_ser2net$ctl)) )
 		{
 		$LOG(KERN_ERR, "Registering 'misc' device failed (name=%s, minor=%d)->%d",
-		       s_ser2net$ctl.name, s_ser2net$ctl.minor, l_rc);
+			s_ser2net$ctl.name, s_ser2net$ctl.minor, l_rc);
 
 		s_del_logent_slab();
 		return	l_rc;
@@ -628,13 +690,26 @@ int	l_rc;
 
 	$PUTMSG("Control device is initialized");
 
-
 	return	0;
 }
 
-static  int s_ser2net$ctl_shut(void)
+/*
+ *   DESCRIPTION: Deregister /dev/ser2net, free the message queue
+ *
+ *   INPUTS:
+ *	NONE
+ *
+ *   IMPLICIT INPUTS:
+ *	s_ser2net$ctl
+ *
+ *   OUTPUTS:
+ *	NONE
+ *
+ *   RETURNS:
+ *	0
+ */
+static  int s_ser2net$ctl_shut (void)
 {
-
 	misc_deregister(&s_ser2net$ctl);
 	s_del_logent_slab();
 
@@ -658,7 +733,9 @@ static  int s_ser2net$ctl_shut(void)
  *   RETURNS:
  *	NONE
  */
-static void s_network_sk_data_ready (struct sock *a_sk)
+static void s_network_sk_data_ready (
+	struct sock	*a_sk
+		)
 {
 SER2NET$CTX	*l_ctx = a_sk->sk_user_data;
 
@@ -843,7 +920,7 @@ u32	l_una = READ_ONCE(tcp_sk(l_sk)->snd_una);
  *	a_ctx:		A context for serial device --- local end-point pair
  *
  *   OUTPUTS:
- *	a_lsock:	A listening socket
+ *	a_lsock:	A listening socket (NULL on error)
  *
  *   RETURNS:
  *	0 or negative error code
@@ -900,7 +977,7 @@ int	l_rc;
  *	a_sock:		The current data socket (NULL - no connection)
  *
  *   OUTPUTS:
- *	a_sock:		The new data socket
+ *	a_sock:		The new data socket (unchanged if there is no new connection)
  *
  *   RETURNS:
  *	0 - a new connection has been accepted, -EAGAIN - no pending connection, or negative error code
@@ -947,20 +1024,24 @@ int	l_rc;
 
 
 /*
- *   DESCRIPTION: A main thread to performs transmiting data from <ser2net> buffer to remote peer, and receiving data from remote peer
- *	to <net2ser> buffer. Client mode: connect to the remote peer, reconnect after a failure. Hub mode (SER2NET$M_NET_HUB): listen
- *	on the local end-point, take a connection, a new connection replaces the current one. The data I/O is the same for both modes.
+ *   DESCRIPTION: The worker thread of a device: transmit data from the <ser2net> ring to the peer, and receive data from
+ *	the peer into the <net2ser> ring. Client mode: connect to the remote peer, reconnect after a failure (a failed connect
+ *	is retried every 3 seconds). Hub mode (SER2NET$M_NET_HUB): listen on the local end-point, take a connection, a new
+ *	connection replaces the current one. The data I/O is the same for both modes. The thread sleeps until a write(),
+ *	a read() that frees space, a socket event, or 5 seconds have passed.
  *
  *   INPUTS:
- *	a_ser2net:	A context for serial device --- remote peer pair
+ *	a_data:		A context for serial device --- end-point pair
  *
  *   OUTPUTS:
  *	NONE
  *
  *   RETURNS:
- *	NONE
+ *	0
  */
-static int s_network_proc(void *a_data)
+static int s_network_proc (
+		void	*a_data
+		)
 {
 SER2NET$CTX	*l_ctx = (SER2NET$CTX *) a_data;
 struct socket *l_sock = NULL, *l_lsock = NULL;						/* l_lsock: the listener of the hub mode */
@@ -1000,7 +1081,7 @@ SER2NET$WATCHDOG l_wd = {0};
 			}
 
 		/*
-		 * Is there data for remote host is configured ? (the hub mode may listen on 0.0.0.0)
+		 * Is the end-point configured ? (the hub mode may listen on 0.0.0.0)
 		 */
 		if ( (!l_hub && !l_ctx->sk.sin_addr.s_addr) || (!l_ctx->sk.sin_port) )
 			{
@@ -1045,7 +1126,7 @@ SER2NET$WATCHDOG l_wd = {0};
 			if ( 0 > (l_rc = sock_create_kern(&init_net, AF_INET, SOCK_STREAM, IPPROTO_TCP, &l_sock)) )
 				{
 				$PUTMSG( "<%s>: sock_create_kern(%pI4:%d)->%d", l_ctx->devname,
-				     &l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_rc );
+					&l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_rc );
 
 				l_sock = NULL;
 				s_network_pause(l_ctx, 3);
@@ -1055,7 +1136,7 @@ SER2NET$WATCHDOG l_wd = {0};
 			s_network_sock_hook(l_ctx, l_sock);					/* The send timeout limits the connect too */
 
 			$PUTMSG("<%s>: Connecting to: %pI4:%d ...", l_ctx->devname,
-					     &l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port));
+						&l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port));
 
 			if (0 > (l_rc = kernel_connect(l_sock, (void *)&l_ctx->sk, sizeof(struct sockaddr), O_RDWR) ) )
 				{
@@ -1063,7 +1144,7 @@ SER2NET$WATCHDOG l_wd = {0};
 				 * Error ? Ok, log this situation, sleep, and will try again ...
 				 */
 				$PUTMSG( "<%s>: kernel_connect(%pI4:%d)->%d, retry after %d seconds ...", l_ctx->devname,
-					     &l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_rc, 3);
+						&l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_rc, 3);
 
 				s_network_sock_close(l_ctx, l_sock);
 				l_sock = NULL;
@@ -1074,12 +1155,10 @@ SER2NET$WATCHDOG l_wd = {0};
 			else	{
 				tcp_sock_set_nodelay(l_sock->sk);
 
-
 				$PUTMSG("<%s>: Connected to: %pI4:%d, sock:%p", l_ctx->devname,
 					&l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_sock);
 				}
 			}
-
 
 
 
@@ -1134,13 +1213,12 @@ SER2NET$WATCHDOG l_wd = {0};
 
 
 
-
 		l_iobuf = &l_ctx->net2ser;
-		if ( (l_len = s_iobuf_getfree(l_iobuf, &l_ptr)) )		/* Is there something from the network ? */
+		if ( (l_len = s_iobuf_getfree(l_iobuf, &l_ptr)) )		/* Is there a room for data from the network ? */
 			{
-			l_iov[IOV$K_CHUNK1].iov_base = l_ptr;			/* We expect at least one chunk of data from the ring  to be sent */
+			l_iov[IOV$K_CHUNK1].iov_base = l_ptr;			/* One continuous free piece of the <net2ser> ring */
 			l_iov[IOV$K_CHUNK1].iov_len  = l_len;
-			l_iov_nr = 1;						/* We always use first element of IOV */
+			l_iov_nr = 1;
 
 			memset(&l_msg, 0, sizeof(l_msg));
 
@@ -1159,32 +1237,21 @@ SER2NET$WATCHDOG l_wd = {0};
 					$PUTMSG("<%s>: Rcvd %d octets", l_ctx->devname, l_rc);
 					}
 				}
-			else	{
-				if ( (l_rc == -EAGAIN) || (l_rc == -EWOULDBLOCK) )
-					{
-					/* It's OK, Just no data to read */
-					//l_do_loop_flag = 1;
-					//$SHOW_INT(l_do_loop_flag);
-					}
-				else	{
-					if ( l_rc == 0 )
-						{
-						$PUTMSG("<%s>: Remote peer: %pI4:%d, sock: %p --- close connection", l_ctx->devname,
-								&l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_sock);
-						}
-					else	{
-						$PUTMSG( "<%s>: kernel_recvmsg(%pI4:%d, MSG_PEEK | MSG_DONTWAIT)->%d", l_ctx->devname,
+			else if ( (l_rc != -EAGAIN) && (l_rc != -EWOULDBLOCK) )	/* -EAGAIN: no data to read, it is OK */
+				{
+				if ( l_rc == 0 )
+					$PUTMSG("<%s>: Remote peer: %pI4:%d, sock: %p --- close connection", l_ctx->devname,
+							&l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_sock);
+				else	$PUTMSG( "<%s>: kernel_recvmsg(%pI4:%d, MSG_PEEK | MSG_DONTWAIT)->%d", l_ctx->devname,
 							&l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_rc);
-						}
 
-					s_network_sock_close(l_ctx, l_sock);
-					l_sock = NULL;
+				s_network_sock_close(l_ctx, l_sock);
+				l_sock = NULL;
 
-					if ( !l_hub )
-						s_network_pause(l_ctx, 1);		/* A peer that accepts and closes: no tight reconnect loop */
+				if ( !l_hub )
+					s_network_pause(l_ctx, 1);			/* A peer that accepts and closes: no tight reconnect loop */
 
-					continue;
-					}
+				continue;
 				}
 			}
 
@@ -1226,7 +1293,6 @@ SER2NET$WATCHDOG l_wd = {0};
 			s_iobuf_isdata(&l_ctx->ser2net) ? "Ready Data" : "Empty" );
 
 
-
 		l_skread_seq = l_ctx->skread_seq;
 		l_outdata_seq = l_ctx->outdata_seq;
 		}
@@ -1245,30 +1311,6 @@ SER2NET$WATCHDOG l_wd = {0};
 
 
 
-
-
-
-
-
-
-
-
-/*
- *   DESCRIPTION: Allocate ser2net context for a caller.
- *	- lookup a <ser2net> context for a given <a_filep.path>
- *	- check status of the found context
- *	- put ser2net context into the a_filp.private_data
- *
- *   INPUTS:
- *	a_inode:
- *	a_filp:
- *
- *   OUTPUTS:
- *	a_filp:
- *
- *   RETURNS:
- *	<errno>
- */
 /*
  *   DESCRIPTION: Ask the worker to drop the data in the <ser2net> ring up to its current <tail>. Called by the producer
  *	side (open/release, under s_open_close_mutex) while no write() runs, so nothing written later is dropped.
@@ -1292,15 +1334,37 @@ static void s_ser2net_drop (
 }
 
 
-static DEFINE_MUTEX(s_open_close_mutex);
-static int s_serial_open(struct inode *a_inode, struct file *a_filp)
+static DEFINE_MUTEX(s_open_close_mutex);				/* Serializes open() and close() of the devices */
+
+/*
+ *   DESCRIPTION: open() of a /dev/ser2netNN device:
+ *	- look up the context by the name of the device file (the last component of the path)
+ *	- refuse a second open: one process at a time
+ *	- drop the data left by the previous open, put the context into a_filp->private_data
+ *
+ *   INPUTS:
+ *	a_inode:	The inode of the device
+ *	a_filp:		The file
+ *
+ *   OUTPUTS:
+ *	a_filp:		<private_data> is the context
+ *
+ *   IMPLICIT INPUTS:
+ *	s_ser2net_ctxs
+ *	p_ser2net_max
+ *
+ *   RETURNS:
+ *	0:		SUCCESS
+ *	-ENODEV:	No device of the name
+ *	-EBUSY:		The device is open already
+ */
+static int s_serial_open (
+	struct inode	*a_inode,
+	struct file	*a_filp
+		)
 {
 int l_rc;
 SER2NET$CTX	*l_ctx;
-
-	//$PUTMSG("a_inode: %p, a_filep: %p, .path=<%s>, .private_data=%p", a_inode, a_filp,
-	//       a_filp->f_path.dentry->d_name.name,
-	//       a_filp->private_data);
 
 	l_ctx = s_ser2net_ctxs;
 	l_rc = -ENODEV;
@@ -1316,8 +1380,8 @@ SER2NET$CTX	*l_ctx;
 			if ( l_ctx->flags & SER2NET$M_SER_OPEN )
 				{
 				$PUTMSG("a_inode: %p, a_filep: %p, .path=<%s>, .private_data=%p --- already open by another process", a_inode, a_filp,
-					       a_filp->f_path.dentry->d_name.name,
-					       a_filp->private_data);
+						a_filp->f_path.dentry->d_name.name,
+						a_filp->private_data);
 
 				l_rc = -EBUSY;
 				break;
@@ -1347,7 +1411,26 @@ SER2NET$CTX	*l_ctx;
 	return l_rc;
 }
 
-static int s_serial_release(struct inode *a_inode, struct file *a_filp)
+/*
+ *   DESCRIPTION: close() of a /dev/ser2netNN device: mark it as not open, reset the event counters of the reader.
+ *	The rings are not reset (the worker may be using them): the worker is asked to drop what has not yet gone to the
+ *	TCP socket (s_ser2net_drop()), a stale request must not reach the line of the next user.
+ *
+ *   INPUTS:
+ *	a_inode:	The inode of the device
+ *	a_filp:		The file, <private_data> is the context
+ *
+ *   OUTPUTS:
+ *	NONE
+ *
+ *   RETURNS:
+ *	0:		SUCCESS
+ *	-ENOLINK:	No context in the file
+ */
+static int s_serial_release (
+	struct inode	*a_inode,
+	struct file	*a_filp
+		)
 {
 SER2NET$CTX	*l_ctx;
 
@@ -1384,21 +1467,24 @@ SER2NET$CTX	*l_ctx;
 
 
 /*
- *   DESCRIPTION: Read data has been received from network leg.
- *	Be advised that we use variant: single producer - single consumer, so we don't need lock anything
+ *   DESCRIPTION: read() of a /dev/ser2netNN device: return the data received from the network. It waits (always,
+ *	O_NONBLOCK is not looked at) until the worker reports new data or the <net2ser> ring is not empty, then returns
+ *	the continuous piece at the head of the ring, at most <a_count> octets, and wakes the worker to refill the ring.
+ *	One producer (the worker) and one consumer (this routine): no lock.
  *
  *   INPUTS:
- *	a_filp:
- *	a_buf:
- *	a_count
- *	a_f_pos:
+ *	a_filp:		The file, <private_data> is the context
+ *	a_buf:		A user buffer
+ *	a_count:	Its size
+ *	a_f_pos:	The file position, not used
  *
  *   OUTPUTS:
- *	NONE
+ *	a_buf:		The data
  *
  *   RETURNS:
- *	>= 0:	A number of data has been returned into the <a_buf>
- *	< 0:	<errno>
+ *	> 0:		A number of octets returned into <a_buf>
+ *	0:		<a_count> is 0, or the wait has ended without data (a signal)
+ *	-EFAULT:	copy_to_user() failed
  */
 static ssize_t s_serial_read (
 	struct file	*a_filp,
@@ -1420,7 +1506,7 @@ char	*l_ptr;
 	l_ctx = a_filp->private_data;
 	l_iobuf = &l_ctx->net2ser;
 
-	$PUTMSG("<%s>: Do Read %ld octets ...", l_ctx->devname, a_count);
+	$PUTMSG("<%s>: Do Read %zu octets ...", l_ctx->devname, a_count);
 
 
 	/* Wait until data is available */
@@ -1445,11 +1531,31 @@ char	*l_ptr;
 	wake_up_interruptible_all(&l_ctx->proc_que);
 
 
-	$PUTMSG("<%s>: Read %ld octets", l_ctx->devname, l_len);
+	$PUTMSG("<%s>: Read %zu octets", l_ctx->devname, l_len);
 
 	return l_len;
 }
 
+/*
+ *   DESCRIPTION: write() of a /dev/ser2netNN device: copy the user data into the <ser2net> ring and wake the worker.
+ *	It does not wait for room: what does not fit into the free space of the ring is not taken. The whole buffer is
+ *	copied in up to two pieces (a wrap of the ring), so the worker sends one write() as one TCP segment.
+ *
+ *   INPUTS:
+ *	a_filp:		The file, <private_data> is the context
+ *	a_buf:		A user buffer with the data
+ *	a_count:	A number of octets in it
+ *	a_f_pos:	The file position, not used
+ *
+ *   OUTPUTS:
+ *	NONE
+ *
+ *   RETURNS:
+ *	> 0:		A number of octets taken
+ *	0:		<a_count> is 0, or the ring is full
+ *	-EIO:		The device is not open
+ *	-EFAULT:	copy_from_user() failed on the first piece
+ */
 static ssize_t s_serial_write (
 		struct file	*a_filp,
 	const char __user	*a_buf,
@@ -1497,20 +1603,36 @@ char	*l_ptr;
 
 
 	/*
-	 * Send signal to weak-up a thread to send data over network
+	 * Wake up the worker to send the data over network
 	 */
 	l_ctx->outdata_seq += 1;
 	wake_up_interruptible(&l_ctx->proc_que);
 
-	$PUTMSG("<%s>: Wrote %ld (from: %ld) octets", l_ctx->devname, l_len, a_count);
+	$PUTMSG("<%s>: Wrote %zu (from: %zu) octets", l_ctx->devname, l_len, a_count);
 	$PUTMSG("<%s>: Do Wake-up for  [proc_que: %p]", l_ctx->devname, &l_ctx->proc_que);
 
 	return l_len;
 }
 
 
-
-static __poll_t	s_serial_poll(struct file *a_filp, struct poll_table_struct *a_ptbl)
+/*
+ *   DESCRIPTION: poll() of a /dev/ser2netNN device: POLLIN if there are data to read, POLLOUT if there is room
+ *	to write. Only the reader's queue is registered: a waiter is woken when data arrive.
+ *
+ *   INPUTS:
+ *	a_filp:		The file, <private_data> is the context
+ *	a_ptbl:		The poll table
+ *
+ *   OUTPUTS:
+ *	NONE
+ *
+ *   RETURNS:
+ *	A mask of POLLIN, POLLOUT; -EIO if the device is not open
+ */
+static __poll_t	s_serial_poll (
+	struct file		*a_filp,
+	struct poll_table_struct *a_ptbl
+		)
 {
 int	l_rc;
 SER2NET$CTX	*l_ctx;
@@ -1539,59 +1661,24 @@ char	*l_ptr;
 }
 
 
-
-static const struct termios s_default_termios = {
-    /* c_iflag - input flags */
-    .c_iflag = (IGNBRK |   /* ignore BREAK as a signal */
-		BRKINT |   /* generate SIGINT on BREAK */
-		IGNPAR |   /* ignore parity errors */
-		ICRNL  |   /* translate CR to NL */
-		IXON   |   /* enable XON/XOFF (output) */
-		IXOFF),    /* enable XON/XOFF (input) */
-
-    /* c_oflag - output flags */
-    .c_oflag = (OPOST |    /* enable output post-processing */
-		ONLCR),    /* translate NL to CR-NL */
-
-    /* c_cflag - control flags */
-    .c_cflag = (CS8   |    /* 8-bit data */
-		CREAD |    /* enable the receiver */
-		HUPCL),    /* hang up on close */
-
-    /* c_lflag - local flags */
-    .c_lflag = (ICANON |  /* canonical input */
-		ECHO   |  /* echo input characters */
-		ECHOE  |  /* echo ERASE */
-		ECHOK  |  /* echo KILL (kill line) */
-		ECHONL |  /* echo NL */
-		ISIG),    /* signal characters (INTR, QUIT, SUSP) */
-
-    .c_line  = N_TTY,      /* the standard line discipline */
-
-    /* c_cc - control characters (NCCS = 32) */
-    .c_cc[VINTR]    = 0x03,   /* Ctrl‑C */
-    .c_cc[VQUIT]    = 0x1C,   /* Ctrl‑\ */
-    .c_cc[VERASE]   = 0x7F,   /* DEL */
-    .c_cc[VKILL]    = 0x15,   /* Ctrl‑U */
-    .c_cc[VEOF]     = 0x04,   /* Ctrl‑D */
-    .c_cc[VTIME]    = 0,      /* timeout (not used in canonical mode) */
-    .c_cc[VMIN]     = 1,      /* at least 1 octet */
-    .c_cc[VSWTC]    = 0,      /* (not used) */
-    .c_cc[VSTART]   = 0x11,   /* Ctrl‑Q */
-    .c_cc[VSTOP]    = 0x13,   /* Ctrl‑S */
-    .c_cc[VSUSP]    = 0x1A,   /* Ctrl‑Z */
-    .c_cc[VEOL]     = 0,      /* (not used) */
-    .c_cc[VEOL2]    = 0,      /* (not used) */
-    .c_cc[VREPRINT] = 0x12,   /* Ctrl‑R */
-    .c_cc[VDISCARD] = 0x0F,   /* Ctrl‑O */
-    .c_cc[VWERASE]  = 0x17,   /* Ctrl‑W */
-    .c_cc[VLNEXT]   = 0x16,   /* Ctrl‑V */
-    .c_cc[VEOL]     = 0,      /* (repeated, kept for compatibility) */
-};
-
-
-
-
+/*
+ *   DESCRIPTION: ioctl() of a /dev/ser2netNN device: just enough of a tty for the programs that configure a serial
+ *	port. TCGETS returns the kept termios (all zeros until a TCSETS*), TCSETS/TCSETSW/TCSETSF keep the given
+ *	termios and apply nothing (the line settings belong to the far end), TIOCMGET returns 0 (no modem lines).
+ *	Every other request, TIOCGSERIAL, TIOCSSERIAL and FIONREAD among them, does nothing and returns success.
+ *
+ *   INPUTS:
+ *	a_filp:		The file, <private_data> is the context
+ *	a_cmd:		The request code
+ *	a_arg:		The user address of the argument
+ *
+ *   OUTPUTS:
+ *	*a_arg:		TCGETS: struct termios; TIOCMGET: int 0
+ *
+ *   RETURNS:
+ *	0:		SUCCESS
+ *	-EFAULT:	The copy to/from the user failed
+ */
 static long	s_serial_ioctl (
 		struct file *	a_filp,
 		unsigned int	a_cmd,
@@ -1617,25 +1704,20 @@ struct tty_struct *l_tty;
 		case TCSETSF:
 			if ( copy_from_user(&l_tty->termios, (void __user *)a_arg, sizeof(struct termios)) )
 				return -EFAULT;
-
-		       break;
+			break;
 
 
 		case TIOCMGET:
 			l_rc = 0;
 
-			if ( copy_to_user( (int __user *)a_arg,(l_rc = 0, &l_rc), sizeof(l_rc)))
+			if ( copy_to_user( (int __user *)a_arg, &l_rc, sizeof(l_rc)) )
 				return -EFAULT;
-
 			break;
 
 		case TIOCGSERIAL:
 		case TIOCSSERIAL:
 		case FIONREAD:
 			break;
-
-		//default:
-		//	return -ENOTTY;
 		}
 
 	return	0;
@@ -1688,20 +1770,26 @@ int	l_rc;
 
 
 /*
- *   DESCRIPTION: Create the device class, then for every context: a char device /dev/ser2netNN and its network worker.
- *	On a failure everything created so far is removed again.
+ *   DESCRIPTION: Create the device class "ser2net" and, for every one of the p_ser2net_max contexts: name it
+ *	ser2netNN, register a character device /dev/ser2netNN and start its network worker. On a failure everything
+ *	created so far is removed again.
  *
  *   INPUTS:
  *	NONE
  *
  *   IMPLICIT INPUTS:
- *	p_ser2net_max
+ *	p_ser2net_max (1 - SER2NET$K_MAXDEV, checked by s_module_init())
+ *
+ *   IMPLICIT OUTPUTS:
+ *	s_class
+ *	s_ser2net_ctxs
  *
  *   OUTPUTS:
  *	NONE
  *
  *   RETURNS:
- *	0 or negative error code
+ *	0:	SUCCESS
+ *	<errno>
  */
 static int s_ser2net_ctxs_init (void)
 {
@@ -1758,7 +1846,7 @@ struct device	*l_dev;
 			}
 
 		/*
-		 * Create worker thread to hand network I/O operations
+		 * Create worker thread to handle network I/O operations
 		 */
 		l_ctx->net_task = kthread_run(s_network_proc, l_ctx, l_ctx->devname);
 		if (IS_ERR(l_ctx->net_task))
@@ -1783,11 +1871,31 @@ struct device	*l_dev;
 
 
 
-
-static int __init s_module_init(void)
+/*
+ *   DESCRIPTION: The module initialization: check the parameters, parse the end-points of p_ser2net_peer into the
+ *	contexts, create /dev/ser2net and the devices. A bad parameter refuses the load (-EINVAL) before anything is created.
+ *
+ *   INPUTS:
+ *	NONE
+ *
+ *   IMPLICIT INPUTS:
+ *	p_ser2net_max, p_ser2net_peer, p_ser2net_peer_nr, p_ser2net_hub, p_ser2net_trace
+ *
+ *   IMPLICIT OUTPUTS:
+ *	s_ser2net_ctxs
+ *
+ *   OUTPUTS:
+ *	NONE
+ *
+ *   RETURNS:
+ *	0:		SUCCESS
+ *	-EINVAL:	A bad parameter
+ *	<errno>
+ */
+static int __init s_module_init (void)
 {
 int	l_rc;
-unsigned l_port;
+unsigned	l_port;
 char	*l_cp;
 
 	$LOG(KERN_INFO, __MODULE__ " Rev: " __IDENT__ " %s", s_author_desc);
@@ -1797,23 +1905,28 @@ char	*l_cp;
 	$SHOW_INT(p_ser2net_peer_nr);
 	$SHOW_INT(p_ser2net_tmo);
 
-	if ( (p_ser2net_max < 1) || (p_ser2net_max > SER2NET$K_MAXDEV) )		/* s_ser2net_ctxs[] has SER2NET$K_MAXDEV entries */
-		{
-		$LOG(KERN_ERR, "p_ser2net_max=%d is out of range 1-%d", p_ser2net_max, SER2NET$K_MAXDEV);
-		return	-EINVAL;
-		}
-
 	if ( (p_ser2net_tmo < 0) || (p_ser2net_tmo > 3600) )
 		{
 		$LOG(KERN_ERR, "p_ser2net_tmo=%d is out of range 0-3600", p_ser2net_tmo);
 		return	-EINVAL;
 		}
 
-	if ( p_ser2net_peer_nr > p_ser2net_max )
+	if ( (p_ser2net_max < 1) || (p_ser2net_max > SER2NET$K_MAXDEV) )	/* s_ser2net_ctxs[] has SER2NET$K_MAXDEV entries */
 		{
-		$LOG(KERN_ERR, "p_ser2net_peer has %d end-points for %d devices", p_ser2net_peer_nr, p_ser2net_max);
+		$LOG(KERN_ERR, "Illegal p_ser2net_max=%d --- expect: 1-%d", p_ser2net_max, SER2NET$K_MAXDEV);
 		return	-EINVAL;
 		}
+
+	if ( p_ser2net_peer_nr > p_ser2net_max )
+		{
+		$LOG(KERN_ERR, "Illegal p_ser2net_peer: %d end-points for p_ser2net_max=%d devices --- expect: one end-point per device",
+			p_ser2net_peer_nr, p_ser2net_max);
+		return	-EINVAL;
+		}
+
+	if ( p_ser2net_peer_nr < p_ser2net_max )
+		$LOG(KERN_WARNING, "p_ser2net_peer: %d end-points for p_ser2net_max=%d devices --- the devices without an end-point stay idle",
+			p_ser2net_peer_nr, p_ser2net_max);
 
 	for (int i = 0; i < p_ser2net_peer_nr; i++)
 		{
@@ -1823,7 +1936,7 @@ char	*l_cp;
 			return	-EINVAL;
 			}
 
-		*l_cp = '\0';								/* Convert IP-address part into internal representative */
+		*l_cp = '\0';							/* Convert IP-address part into internal representation */
 
 		if ( !in4_pton(p_ser2net_peer[i], -1, (u8 *) &s_ser2net_ctxs[i].sk.sin_addr.s_addr, -1, NULL)
 			|| (!s_ser2net_ctxs[i].sk.sin_addr.s_addr && !p_ser2net_hub) )	/* Hub: 0.0.0.0 is all interfaces */
@@ -1836,7 +1949,7 @@ char	*l_cp;
 
 		if ( kstrtouint(l_cp, 10, &l_port) || !l_port || (l_port > 65535) )
 			{
-			$LOG(KERN_ERR, "Illformed/illegal end-point: <%s> --- expect: <IP>:<port> pair", p_ser2net_peer[i]);
+			$LOG(KERN_ERR, "Illformed/illegal end-point: <%s:%s> --- expect: <IP>:<port> pair, port 1-65535", p_ser2net_peer[i], l_cp);
 			return	-EINVAL;
 			}
 
@@ -1852,7 +1965,7 @@ char	*l_cp;
 		$LOG(KERN_ERR, "Initialization of control device failed, errno: %d", l_rc);
 		return	l_rc;
 		}
-#if 1
+
 	if ( (l_rc = s_ser2net_ctxs_init()) )
 		{
 		$LOG(KERN_ERR, "Initialization of context failed, errno: %d", l_rc);
@@ -1860,14 +1973,30 @@ char	*l_cp;
 		return	l_rc;
 		}
 
-#endif
 	$LOG(KERN_INFO, "%d contexts is initialized", p_ser2net_max);
 
 	return	0;
 }
 
 
-static void __exit s_module_exit(void)
+/*
+ *   DESCRIPTION: The module unload: for every device remove /dev/ser2netNN and stop its worker (each stop may take
+ *	up to ~2 x SER2NET$K_SNDTMO seconds while the worker is in a connect and then a send), then the class and /dev/ser2net.
+ *
+ *   INPUTS:
+ *	NONE
+ *
+ *   IMPLICIT INPUTS:
+ *	s_ser2net_ctxs
+ *	p_ser2net_max
+ *
+ *   OUTPUTS:
+ *	NONE
+ *
+ *   RETURNS:
+ *	NONE
+ */
+static void __exit s_module_exit (void)
 {
 	s_ser2net_ctxs_shut(p_ser2net_max);
 	s_ser2net$ctl_shut();
@@ -1877,11 +2006,3 @@ static void __exit s_module_exit(void)
 
 module_init(s_module_init);
 module_exit(s_module_exit);
-
-
-
-
-#else
-
-
-#endif

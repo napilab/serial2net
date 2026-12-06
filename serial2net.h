@@ -1,14 +1,16 @@
 /*
 **++
 **
+**  MODULE: SER2NET-DEFS,  IDENT: X.01-02,  REV: 01.02.00
+**
 **  FACILITY: A yet another Linux driver to pass serial I/O over network
 **
-**  ENVIRONMENT: Linux
+**  ENVIRONMENT: Linux kernel
 **
-**  DESCRIPTION: Data Srtuctures and constant definitions is supposed to be used across all  modules
+**  DESCRIPTION: Data structures and constant definitions of the SER2NET driver: the I/O ring and its routines,
+**	the device context, the codes of the control requests.
 **
-**
-**  AUTHORS: Ruslan R. (The BadAss Sysman) Laishev
+**  AUTHORS: StarLet Squad and Ruslan R. Laishev (AKA: BadAss SysMan)
 **
 **  CREATION DATE:  13-JAN-2026
 **
@@ -16,6 +18,11 @@
 **
 **	 6-DEC-2026	RRL	X.01-01: The I/O ring: free-running <head>/<tail> with acquire/release, no <fl_full>, no reset;
 **				s_iobuf_getdata2(); the context: ser2net_drop_to/seq, sk_data_ready_orig. SER2NET$WATCHDOG.
+**
+**	 6-DEC-2026	RRL	X.01-02 / REV: 01.02.00 - A style pass, no change of the code: the MODULE/IDENT/REV line,
+**				a routine header for s_iobuf_getdata(), comments to the constants, the flags and the
+**				context fields (what is used and what is not), the control codes are marked as not
+**				implemented; the unused $IPv4_BYTES/$IPv4_ADDR macros are removed.
 **
 **--
 */
@@ -28,12 +35,12 @@
 #include	<linux/wait.h>
 #include	<net/sock.h>
 
-#define	SER2NET$K_MAXDEV	32
-#define	SER2NET$SZ_DEVNAME	32
-#define SER2NET$T_DEVNAME	"ser2net"
-#define SER2NET$SZ_IOBUF	4096
-#define SER2NET$K_SNDTMO	5			/* Seconds: send/connect timeout of the worker's sockets */
-#define SER2NET$K_DEFTMO	15			/* Seconds: default of p_ser2net_tmo (dead connection detection) */
+#define	SER2NET$K_MAXDEV	32				/* The maximum of the /dev/ser2netNN devices (p_ser2net_max) */
+#define	SER2NET$SZ_DEVNAME	32				/* The room for a device name */
+#define SER2NET$T_DEVNAME	"ser2net"			/* The class name and the prefix of the device names */
+#define SER2NET$SZ_IOBUF	4096				/* The size of an I/O ring, a power of 2 */
+#define SER2NET$K_SNDTMO	5				/* Seconds: send/connect timeout of the worker's sockets */
+#define SER2NET$K_DEFTMO	15				/* Seconds: default of p_ser2net_tmo (dead connection detection) */
 
 
 #ifdef	__SER2NET_KERNEL
@@ -42,11 +49,12 @@
 
 /*
  * A ring of one producer and one consumer without locks: each side moves only its own counter, nobody resets the ring
- * while the other side may use it (open/close ask the worker to drop the old <ser2net> data, see s_ser2net_drop()). <head> (the consumer) and <tail> (the producer) are free-running
- * counters, an index in <data> is a counter modulo SER2NET$SZ_IOBUF (a power of 2); <tail> - <head> is the amount of data,
- * so a full ring and an empty one differ without a flag both sides would write. Every routine takes the counter of the other
- * side once (smp_load_acquire), so a value that moves under it cannot make a negative or an oversized length; a side publishes
- * its counter by smp_store_release() after it has copied the data.
+ * while the other side may use it (open and close ask the worker to drop the old <ser2net> data, see s_ser2net_drop()).
+ * <head> (the consumer) and <tail> (the producer) are free-running counters, an index in <data> is a counter modulo
+ * SER2NET$SZ_IOBUF (a power of 2); <tail> - <head> is the amount of data, so a full ring and an empty one differ without
+ * a flag both sides would write. Every routine takes the counter of the other side once (smp_load_acquire), so a value
+ * that moves under it cannot make a negative or an oversized length; a side publishes its counter by smp_store_release()
+ * after it has copied the data.
  */
 typedef struct ser2net_iobuf_t {
 	unsigned	head,					/* Consumer: the next octet to take */
@@ -70,19 +78,19 @@ typedef struct ser2net_watchdog_t {
 
 
 /*
- *   DESCRIPTION: Check for data in the given buffer
+ *  DESCRIPTION: Check for data in the given ring (either side may call it, the answer may be stale at once)
  *
- *   INPUTS:
- *	a_iobuf:	A buffer to check
+ *  INPUTS:
+ *	a_iobuf:	Address of the ring I/O buffer
  *
- *   OUTPUTS:
- *	NONE:
+ *  OUTPUTS:
+ *	NONE
  *
- *   RETURNS:
+ *  RETURNS:
  *	0:	No data
- *	1:	Data is in buffer
+ *	1:	There are data in the ring
  */
-static inline size_t s_iobuf_isdata(
+static inline size_t s_iobuf_isdata (
 		SER2NET$IOBUF	*a_iobuf
 		)
 {
@@ -92,16 +100,17 @@ static inline size_t s_iobuf_isdata(
 
 
 /*
- *  DESCRIPTION: Producer: return a continuous free space in the I/O buffer
+ *  DESCRIPTION: Producer: return the continuous free space in the ring: from <tail> up to the end of the data area
+ *	or up to <head>, what comes first.
  *
  *  INPUTS:
  *	a_ring:		Address of the ring I/O buffer
  *
  *  OUTPUTS:
- *	a_free:		An address of first free byte in the buffer
+ *	a_free:		The address of the first free octet in the ring
  *
  *  RETURNS:
- *	Size of the space (0 - the buffer is full)
+ *	Size of the space (0 - the ring is full)
  */
 static inline int s_iobuf_getfree (
 		SER2NET$IOBUF	*a_ring,
@@ -122,7 +131,7 @@ unsigned	l_head = smp_load_acquire(&a_ring->head),			/* The consumer has done wi
  *
  *  INPUTS:
  *	a_ring:		Address of the ring I/O buffer
- *	a_count:	A count of has been used octets in the buffer
+ *	a_count:	A count of the octets put into the ring
  *
  *  OUTPUTS:
  *	NONE
@@ -141,18 +150,18 @@ static inline void s_iobuf_adjfree (
 
 
 /*
- *  DESCRIPTION: Consumer: return the data in the I/O buffer: the continuous piece at <head>, and the length of the second
- *	piece at the start of the buffer when the data wrap around the end, both from one look at <tail>.
+ *  DESCRIPTION: Consumer: return the data in the ring: the continuous piece at <head>, and the length of the second
+ *	piece at the start of the data area when the data wrap around the end, both from one look at <tail>.
  *
  *  INPUTS:
  *	a_ring:		Address of the ring I/O buffer
  *
  *  OUTPUTS:
- *	a_data:		An address of the first piece
+ *	a_data:		The address of the first piece
  *	a_len2:		(optional) Length of the second piece (at a_ring->data), 0 - no wrap
  *
  *  RETURNS:
- *	Length of the first piece (0 - the buffer is empty)
+ *	Length of the first piece (0 - the ring is empty)
  */
 static inline int s_iobuf_getdata2 (
 		SER2NET$IOBUF	*a_ring,
@@ -174,6 +183,18 @@ unsigned	l_tail = smp_load_acquire(&a_ring->tail),			/* The producer has put the
 	return	l_len1;
 }
 
+/*
+ *  DESCRIPTION: Consumer: return the continuous piece of data at <head> (the part after a wrap is not counted)
+ *
+ *  INPUTS:
+ *	a_ring:		Address of the ring I/O buffer
+ *
+ *  OUTPUTS:
+ *	a_data:		The address of the piece
+ *
+ *  RETURNS:
+ *	Length of the piece (0 - the ring is empty)
+ */
 static inline int s_iobuf_getdata (
 		SER2NET$IOBUF	*a_ring,
 			char	**a_data
@@ -183,11 +204,11 @@ static inline int s_iobuf_getdata (
 }
 
 /*
- *  DESCRIPTION: Consumer: release <a_count> octets taken from the buffer
+ *  DESCRIPTION: Consumer: release <a_count> octets taken from the ring
  *
  *  INPUTS:
  *	a_ring:		Address of the ring I/O buffer
- *	a_count:	A count of taken octets
+ *	a_count:	A count of the taken octets
  *
  *  OUTPUTS:
  *	NONE
@@ -206,21 +227,21 @@ static inline void s_iobuf_adjdata (
 
 
 enum {
-	SER2NET$M_SER_OPEN = (1 << 0),
-	SER2NET$M_NET_OPEN = (1 << 1),
-	SER2NET$M_NET_HUB = (1 << 2),
+	SER2NET$M_SER_OPEN = (1 << 0),			/* The device is open by a process */
+	SER2NET$M_NET_OPEN = (1 << 1),			/* Not used */
+	SER2NET$M_NET_HUB = (1 << 2),			/* Hub mode: the end-point is a local TCP-listener */
 };
 
 enum {
-	SER2NET$K_SEQ_CUR = 0,
-	SER2NET$K_SEQ_OLD,
+	SER2NET$K_SEQ_CUR = 0,				/* indata_seq[]: bumped by the worker when <net2ser> has data */
+	SER2NET$K_SEQ_OLD,				/*  --//-- the value the reader has seen last */
 
 	SER2NET$K_SEQ_MAX
 };
 
 
 typedef struct ser2net_ctx_t {
-	int	flags;
+	int	flags;					/* SER2NET$M_* */
 
 	char	devname[SER2NET$SZ_DEVNAME + 1];	/* Device name like "ser2netXX" */
 
@@ -228,22 +249,22 @@ typedef struct ser2net_ctx_t {
 	SER2NET$IOBUF	ser2net,			/* I/O buffer for serial-to-network direction */
 			net2ser;			/*  --//--        network-to-serial --//--    */
 
-	struct wait_queue_head proc_que,		/* Outgoing data in the <ser2net> buffer is ready */
-			readq;				/* Incoming data in the <net2ser> buffer is ready */
+	struct wait_queue_head proc_que,		/* The worker waits here: data to send, a socket event, an open */
+			readq;				/* read() and poll() wait here for data in <net2ser> */
 
-	struct sockaddr_in sk;				/* Socket for remote peer */
+	struct sockaddr_in sk;				/* The end-point: a remote peer, or a local address in the hub mode */
 
-	struct task_struct *net_task;			/* A task\thread to performs network I/O */
+	struct task_struct *net_task;			/* A kernel thread to perform the network I/O */
 
 		dev_t	devt;
 	struct cdev	scdev;
 
-	struct tty_struct tty;
+	struct tty_struct tty;				/* Only <termios> is used: TCGETS/TCSETS keep it, nothing applies it */
 
 
-	int		skread_seq,
-			indata_seq[SER2NET$K_SEQ_MAX],
-			outdata_seq;
+	int		skread_seq,			/* Bumped on a socket event and when read() frees space in <net2ser> */
+			indata_seq[SER2NET$K_SEQ_MAX],	/* See SER2NET$K_SEQ_* */
+			outdata_seq;			/* Bumped by write() */
 
 	unsigned	ser2net_drop_to,			/* s_ser2net_drop(): the worker drops <ser2net> up to it */
 			ser2net_drop_seq;			/*  --//-- a request, the worker takes it on change */
@@ -255,10 +276,14 @@ typedef struct ser2net_ctx_t {
 #endif	/* __SER2NET_KERNEL */
 
 
+/*
+ * The codes of the control requests to /dev/ser2net. Reserved: the driver does not implement them,
+ * an ioctl() on /dev/ser2net returns EOPNOTSUPP.
+ */
 enum {
-	SER2NET$K_CTL_GETINFO = 0,			/* Get generaL about of the module */
+	SER2NET$K_CTL_GETINFO = 0,			/* Get general information about the module */
 	SER2NET$K_CTL_TRACE,				/* Set TRACE=ON|OFF */
-	SER2NET$K_CTL_SETDVI,				/* Set Device Information vector for specified <ser2netXX>*/
+	SER2NET$K_CTL_SETDVI,				/* Set Device Information vector for specified <ser2netXX> */
 	SER2NET$K_CTL_GETDVI,				/* Get --//-- */
 
 
@@ -269,27 +294,6 @@ enum {
 #define	IOCTL$K_TRACE		_IO(135,	SER2NET$K_CTL_TRACE, int)
 #define	IOCTL$K_SETDVI		_IOWR(135,	SER2NET$K_CTL_SETDVI, char *)
 #define	IOCTL$K_GETDVI		_IOWR(135,	SER2NET$K_CTL_GETDVI, char *)
-
-
-
-#ifndef $IPv4_BYTES
-#define $IPv4_BYTES_FMT "%u.%u.%u.%u"
-#define $IPv4_BYTES(addr) \
-		(uint8_t) ((addr) & 0xFF), \
-		(uint8_t) (((addr) >> 8) & 0xFF),\
-		(uint8_t) (((addr) >> 16) & 0xFF),\
-		(uint8_t) (((addr) >> 24) & 0xFF)
-#endif
-
-#ifndef $IPv4_ADDR
-#define $IPv4_ADDR(a,b,c,d) htonl(( \
-    ((uint32_t)(a) << 24) | \
-    ((uint32_t)(b) << 16) | \
-    ((uint32_t)(c) <<  8) | \
-    ((uint32_t)(d)      )) \
-)
-
-#endif
 
 
 
