@@ -1,7 +1,7 @@
 #if 1
 #define	__MODULE__	"SER2NET"
-#define	__IDENT__	"X.00-08ECO1"
-#define	__REV__		"00.08.01"
+#define	__IDENT__	"X.00-08ECO2"
+#define	__REV__		"00.08.02"
 
 /*
 **++
@@ -87,6 +87,13 @@
 **				the reader did not wake the network worker, OLD sequence was never updated); fixed unbounded growth
 **				of the /dev/ser2net message queue when nobody reads it (LOGENT$MAX_NR) - OOM on a long transfer;
 **				kernel 7.x: kernel_connect()/kernel_bind() take struct sockaddr_unsized; Makefile: obj-m without "./".
+**
+**	 5-DEC-2026	DMN	X.00-08ECO2: s_serial_open(): the device name was compared by memcmp() over SER2NET$SZ_DEVNAME octets,
+**				i.e. with the garbage after the NUL in the dentry name - "Device has not been found" at random, use strncmp();
+**				a frame that crosses the end of the <ser2net> ring was sent by two kernel_sendmsg() calls, the second one
+**				was held by the TCP autocorking until TX completion of the first (stmmac: up to 5 ms) - a gap in the middle
+**				of the frame on the serial line (RS-485 echo collides, Modbus RTU frame breaks): s_serial_write() now copies
+**				the whole user buffer (two pieces on the wrap), the worker sends both pieces by one kernel_sendmsg().
 **
 **
 **--
@@ -625,7 +632,8 @@ static int s_network_proc(void *a_data)
 {
 SER2NET$CTX	*l_ctx = (SER2NET$CTX *) a_data;
 struct socket *l_sock;
-struct kvec l_iov;
+struct kvec l_iov, l_iov2[2];								/* l_iov2: two pieces of the <ser2net> ring */
+int	l_nvec;
 struct msghdr l_msg;
 int l_rc, l_len;
 SER2NET$IOBUF	*l_iobuf;
@@ -704,12 +712,25 @@ int	l_skread_seq, l_outdata_seq;
 		l_iobuf = &l_ctx->ser2net;
 		if ( (l_len = s_iobuf_getdata(l_iobuf, &l_ptr)) )		/* Is there something to send over network ? */
 			{
-			l_iov.iov_base = l_ptr;
-			l_iov.iov_len  = l_len;
+			l_iov2[0].iov_base = l_ptr;
+			l_iov2[0].iov_len  = l_len;
+			l_nvec = 1;
+
+			/*
+			 * The data wraps around the end of the ring: send both pieces by one kernel_sendmsg(), so a frame goes
+			 * as one TCP segment, a second small send would be held by the TCP autocorking until TX completion.
+			 */
+			if ( (l_iobuf->head + l_len == SER2NET$SZ_IOBUF) && (l_iobuf->tail > 0) && (l_iobuf->tail <= l_iobuf->head) )
+				{
+				l_iov2[1].iov_base = l_iobuf->data;
+				l_iov2[1].iov_len  = l_iobuf->tail;
+				l_len += l_iobuf->tail;
+				l_nvec = 2;
+				}
 
 			memset(&l_msg, 0, sizeof(l_msg));
 
-			if ( 0 > (l_rc = kernel_sendmsg(l_sock, &l_msg, &l_iov, 1, l_len)) )
+			if ( 0 > (l_rc = kernel_sendmsg(l_sock, &l_msg, l_iov2, l_nvec, l_len)) )
 				{
 				$PUTMSG("<%s>: Sending to: %pI4:%d, sock: %p --- failed, errno: %d", l_ctx->devname,
 						&l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_sock, l_rc);
@@ -1076,7 +1097,7 @@ SER2NET$CTX	*l_ctx;
 
 	for (int i = 0; i < p_ser2net_max; i++, l_ctx++)
 		{
-		if ( !(memcmp(a_filp->f_path.dentry->d_name.name, l_ctx->devname, SER2NET$SZ_DEVNAME)) )
+		if ( !(strncmp(a_filp->f_path.dentry->d_name.name, l_ctx->devname, SER2NET$SZ_DEVNAME)) )
 			{
 			a_filp->private_data = l_ctx;
 
@@ -1219,7 +1240,7 @@ static ssize_t s_serial_write (
 SER2NET$CTX	*l_ctx;
 SER2NET$IOBUF	*l_iobuf;
 int	l_rc;
-size_t	l_len;
+size_t	l_len, l_part;
 char	*l_ptr;
 
 	if ( !a_count )
@@ -1234,16 +1255,25 @@ char	*l_ptr;
 	l_iobuf = &l_ctx->ser2net;
 
 
-	if ( !(l_len = s_iobuf_getfree(l_iobuf, &l_ptr)) )			/* Get pointer and size of free space */
+	/*
+	 * Copy the whole user buffer, by two pieces if it wraps around the end of the ring,
+	 * so the worker sends one write() as one TCP segment
+	 */
+	for ( l_len = 0; (l_len < a_count) && (l_part = s_iobuf_getfree(l_iobuf, &l_ptr)); l_len += l_part)
+		{
+		l_part = min(l_part, a_count - l_len);
+
+		if ( (l_rc = copy_from_user(l_ptr, a_buf + l_len, l_part)) )	/* Get data into local buffer */
+			{
+			$LOG(KERN_ERR, "<%s>: copy_from_user(%zu octets) --- failed, %d octets not copied", l_ctx->devname, l_part, l_rc);
+			return	l_len ? l_len : -EFAULT;
+			}
+
+		s_iobuf_adjfree(l_iobuf, l_part);				/* Adjust <tail> */
+		}
+
+	if ( !l_len )
 		return	0;
-
-	l_len = min(l_len, a_count);
-
-
-	if ( (l_rc = copy_from_user(l_ptr, a_buf, l_len)) )			/* Get data into local buffer */
-		return -EFAULT;
-
-	s_iobuf_adjfree(l_iobuf, l_len);					/* Adjust <head> */
 
 
 	/*
