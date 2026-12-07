@@ -14,6 +14,9 @@
 **
 **  MODIFICATION HISTORY:
 **
+**	 6-DEC-2026	RRL	X.01-01: The I/O ring: free-running <head>/<tail> with acquire/release, no <fl_full>, no reset;
+**				s_iobuf_getdata2(); the context: ser2net_drop_to/seq, sk_data_ready_orig. SER2NET$WATCHDOG.
+**
 **--
 */
 
@@ -29,36 +32,42 @@
 #define	SER2NET$SZ_DEVNAME	32
 #define SER2NET$T_DEVNAME	"ser2net"
 #define SER2NET$SZ_IOBUF	4096
+#define SER2NET$K_SNDTMO	5			/* Seconds: send/connect timeout of the worker's sockets */
+#define SER2NET$K_DEFTMO	15			/* Seconds: default of p_ser2net_tmo (dead connection detection) */
 
 
 #ifdef	__SER2NET_KERNEL
 
 
 
+/*
+ * A ring of one producer and one consumer without locks: each side moves only its own counter, nobody resets the ring
+ * while the other side may use it (open/close ask the worker to drop the old <ser2net> data, see s_ser2net_drop()). <head> (the consumer) and <tail> (the producer) are free-running
+ * counters, an index in <data> is a counter modulo SER2NET$SZ_IOBUF (a power of 2); <tail> - <head> is the amount of data,
+ * so a full ring and an empty one differ without a flag both sides would write. Every routine takes the counter of the other
+ * side once (smp_load_acquire), so a value that moves under it cannot make a negative or an oversized length; a side publishes
+ * its counter by smp_store_release() after it has copied the data.
+ */
 typedef struct ser2net_iobuf_t {
-	volatile int	head, tail,
-			fl_full;
+	unsigned	head,					/* Consumer: the next octet to take */
+			tail;					/* Producer: the next octet to put */
 	char		data[SER2NET$SZ_IOBUF];
 } SER2NET$IOBUF;
 
+static_assert( !(SER2NET$SZ_IOBUF & (SER2NET$SZ_IOBUF - 1)), "SER2NET$SZ_IOBUF must be a power of 2");
+
+#define	SER2NET$M_IOBUF		(SER2NET$SZ_IOBUF - 1)
+
 /*
- *   DESCRIPTION: Reset buffer's internal structure
- *
- *   INPUTS:
- *	a_iobuf:	A buffer to check
- *
- *   OUTPUTS:
- *	NONE:
- *
- *   RETURNS:
- *	NONE
+ * The stall watchdog of a worker (s_network_stalled()): the socket it watches, the last <snd_una> seen and since when there is no progress
  */
-static inline size_t s_iobuf_reset(
-		SER2NET$IOBUF	*a_iobuf
-		)
-{
-	return a_iobuf->tail = a_iobuf->head = 0;
-}
+typedef struct ser2net_watchdog_t {
+	struct socket	*sock;
+	u32		una;
+	unsigned long	stamp;					/* jiffies: the first check that saw no progress */
+	int		stalling;				/* 1 - <stamp> is set, no progress since */
+} SER2NET$WATCHDOG;
+
 
 /*
  *   DESCRIPTION: Check for data in the given buffer
@@ -77,13 +86,13 @@ static inline size_t s_iobuf_isdata(
 		SER2NET$IOBUF	*a_iobuf
 		)
 {
-	return a_iobuf->fl_full || (a_iobuf->tail != a_iobuf->head);
+	return	READ_ONCE(a_iobuf->tail) != READ_ONCE(a_iobuf->head);
 }
 
 
 
 /*
- *  DESCRIPTION: Return a continues space in the I/O buffer
+ *  DESCRIPTION: Producer: return a continuous free space in the I/O buffer
  *
  *  INPUTS:
  *	a_ring:		Address of the ring I/O buffer
@@ -92,46 +101,24 @@ static inline size_t s_iobuf_isdata(
  *	a_free:		An address of first free byte in the buffer
  *
  *  RETURNS:
- *	Size of the space
+ *	Size of the space (0 - the buffer is full)
  */
 static inline int s_iobuf_getfree (
 		SER2NET$IOBUF	*a_ring,
 			char	**a_free
 		)
 {
-	if ( a_ring->fl_full )
-		return 0;			/* No free space */
+unsigned	l_head = smp_load_acquire(&a_ring->head),			/* The consumer has done with the data before it */
+		l_tail = a_ring->tail,
+		l_idx = l_tail & SER2NET$M_IOBUF;
 
+	*a_free = &a_ring->data[l_idx];
 
-	*a_free = &a_ring->data[a_ring->tail];
-
-	/*
-		    Old --->>> New
-	 +-----+--------------------+----------------------+
-	 | Free|       Data         |  Free                |
-	 +-----+--------------------+----------------------+
-	       ^                    ^
-	      Head                Tail
-	*/
-	if ( a_ring->tail >= a_ring->head )
-		return SER2NET$SZ_IOBUF - a_ring->tail;
-
-
-	/*
-					 Old --->>> New
-	 +-----+--------------------+----------------------+
-	 | Data|       Free         |  Data                |
-	 +-----+--------------------+----------------------+
-	       ^                    ^
-	      Tail                Head
-	*/
-
-	return a_ring->head - a_ring->tail;
+	return	min_t(unsigned, SER2NET$SZ_IOBUF - (l_tail - l_head), SER2NET$SZ_IOBUF - l_idx);
 }
 
 /*
- *  DESCRIPTION: Correct ring buffer counters according has been allocated space,
- *	set "buffer if full" flag if need.
+ *  DESCRIPTION: Producer: publish <a_count> octets put into the space returned by s_iobuf_getfree()
  *
  *  INPUTS:
  *	a_ring:		Address of the ring I/O buffer
@@ -148,57 +135,72 @@ static inline void s_iobuf_adjfree (
 			int	a_count
 		)
 {
-	if ( !a_count )
-		return;
-
-	a_ring->tail = (a_ring->tail + a_count) % SER2NET$SZ_IOBUF;
-	a_ring->fl_full = (a_ring->tail == a_ring->head);
+	smp_store_release(&a_ring->tail, a_ring->tail + a_count);		/* The data are in place before the new <tail> */
 }
 
 
+
+/*
+ *  DESCRIPTION: Consumer: return the data in the I/O buffer: the continuous piece at <head>, and the length of the second
+ *	piece at the start of the buffer when the data wrap around the end, both from one look at <tail>.
+ *
+ *  INPUTS:
+ *	a_ring:		Address of the ring I/O buffer
+ *
+ *  OUTPUTS:
+ *	a_data:		An address of the first piece
+ *	a_len2:		(optional) Length of the second piece (at a_ring->data), 0 - no wrap
+ *
+ *  RETURNS:
+ *	Length of the first piece (0 - the buffer is empty)
+ */
+static inline int s_iobuf_getdata2 (
+		SER2NET$IOBUF	*a_ring,
+			char	**a_data,
+			int	*a_len2
+		)
+{
+unsigned	l_tail = smp_load_acquire(&a_ring->tail),			/* The producer has put the data before it */
+		l_head = a_ring->head,
+		l_idx = l_head & SER2NET$M_IOBUF,
+		l_used = l_tail - l_head,
+		l_len1 = min_t(unsigned, l_used, SER2NET$SZ_IOBUF - l_idx);
+
+	*a_data = &a_ring->data[l_idx];
+
+	if ( a_len2 )
+		*a_len2 = l_used - l_len1;
+
+	return	l_len1;
+}
 
 static inline int s_iobuf_getdata (
 		SER2NET$IOBUF	*a_ring,
 			char	**a_data
 		)
 {
-	if ( (!a_ring->fl_full) && (a_ring->head == a_ring->tail) )
-		return 0;							/* No data in the buffer */
-
-
-	*a_data = &a_ring->data[a_ring->head];
-
-	/*
-		    Old --->>> New
-	 +-----+--------------------+----------------------+
-	 | Free|       Data         |  Free                |
-	 +-----+--------------------+----------------------+
-	       ^                    ^
-	      Head                Tail
-	*/
-	if ( a_ring->head < a_ring->tail )
-		return	a_ring->tail - a_ring->head;
-
-
-	/*
-					 Old --->>> New
-	 +-----+--------------------+----------------------+
-	 | Data|       Free         |  Data                |
-	 +-----+--------------------+----------------------+
-	       ^                    ^
-	      Tail                Head
-	*/
-	return	SER2NET$SZ_IOBUF - a_ring->head;
-
+	return	s_iobuf_getdata2(a_ring, a_data, NULL);
 }
 
+/*
+ *  DESCRIPTION: Consumer: release <a_count> octets taken from the buffer
+ *
+ *  INPUTS:
+ *	a_ring:		Address of the ring I/O buffer
+ *	a_count:	A count of taken octets
+ *
+ *  OUTPUTS:
+ *	NONE
+ *
+ *  RETURNS:
+ *	NONE
+ */
 static inline void s_iobuf_adjdata (
 		SER2NET$IOBUF	*a_ring,
 			int	a_count
 		)
 {
-	a_ring->head = (a_ring->head + a_count) %SER2NET$SZ_IOBUF;
-	a_ring->fl_full = 0;						/* Buffer got free space !!! */
+	smp_store_release(&a_ring->head, a_ring->head + a_count);		/* The data are taken before the space is given back */
 }
 
 
@@ -242,6 +244,11 @@ typedef struct ser2net_ctx_t {
 	int		skread_seq,
 			indata_seq[SER2NET$K_SEQ_MAX],
 			outdata_seq;
+
+	unsigned	ser2net_drop_to,			/* s_ser2net_drop(): the worker drops <ser2net> up to it */
+			ser2net_drop_seq;			/*  --//-- a request, the worker takes it on change */
+
+	void		(*sk_data_ready_orig)(struct sock *);	/* The callback of a socket before s_network_sock_hook() */
 } SER2NET$CTX;
 
 

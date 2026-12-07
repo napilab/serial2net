@@ -1,7 +1,7 @@
 #if 1
 #define	__MODULE__	"SER2NET"
-#define	__IDENT__	"X.00-08ECO2"
-#define	__REV__		"00.08.02"
+#define	__IDENT__	"X.01-01"
+#define	__REV__		"01.01.00"
 
 /*
 **++
@@ -27,13 +27,15 @@
 **		p_ser2net_max=<number>	-	A number of serial devices, p_ser2net_max=4 will create /dev/ser2net00 ... /dev/ser2net03
 **		p_ser2net_trace -		Enable extensible diagnostic output for debug and troubleshooting purpose
 **		p_ser2net_peer -		A coma-separated list of host:port pairs, should be corresponding to number of <ser2netXX> devices:
-**						"host1:port1, host2:por2, host3:port3"
+**						"host1:port1,host2:port2,host3:port3"
 **							/dev/ser2net00 ---- host1:port1
 **								...
 **							/dev/ser2net02 ---- host3:port3
 **
+**		p_ser2net_tmo=<seconds> -	Dead connection detection (watchdog on unacknowledged data, keepalive), default 15, 0 - off
 **		p_ser2net_hub -			Switch driver to Hub\Server mode, in this case <p_ser2net_peer> defines  local end-points (TCP-listeners) to
-**						accept remote connections.
+**						accept remote connections (0.0.0.0:<port> - all interfaces). One connection per device,
+**						a new connection replaces the current one.
 **
 **  EXAMPLE: (Note that the driver is compiled with *debug* option)
 **
@@ -95,6 +97,37 @@
 **				of the frame on the serial line (RS-485 echo collides, Modbus RTU frame breaks): s_serial_write() now copies
 **				the whole user buffer (two pieces on the wrap), the worker sends both pieces by one kernel_sendmsg().
 **
+**	 6-DEC-2026	RRL	X.01-01: The hub mode (p_ser2net_hub) did not work at all: s_network_hub_proc() was never started,
+**				SER2NET$M_NET_HUB was never set (SER2NET$M_NET_HUB & 1 == 0), the I/O went through the listening socket
+**				instead of the accepted one, the blocking kernel_accept() hung rmmod. s_network_hub_proc() is removed,
+**				s_network_proc() serves both modes: the hub mode keeps one listener (SO_REUSEADDR) until the worker
+**				is stopped, takes a connection by a non-blocking accept, a new connection replaces the current one;
+**				the data I/O (and the ECO2 fix) is common. The hub mode accepts 0.0.0.0 (all interfaces).
+**				The worker's waits and pauses end at once on kthread_stop(); send and connect have a 5 s timeout
+**				(SER2NET$K_SNDTMO): a peer that does not read or a dead host keeps rmmod up to ~10 s per device (a connect, then a send), the devices one by one.
+**				A fatal send error closes the connection (was: a busy loop on a dead socket). Our sockets get their
+**				callback back before release (sk_callback_lock). No $PUTMSG in the softirq callback (GFP_KERNEL,
+**				spinlock without BH). A peer address is parsed by in4_pton(): a typo is an error, not 0.0.0.0.
+**				The rings are not reset under the worker: open and close drop the old data by the consumer of each
+**				ring (s_ser2net_drop() asks the worker for <ser2net>), also while there is no connection. A nano refactoring (one l_iov[], CHUNK names) of the I/O.
+**				Crash fixes: s_open_close_mutex was never initialized (DEFINE_MUTEX); p_ser2net_max/peer/hub were
+**				writable in sysfs (rmmod then walked contexts never created) - read-only now; /dev/ser2net did not
+**				hold the module (.owner); a failed load left devices and running workers behind - removed now
+**				(s_ser2net_ctxs_shut()). Load-time checks: p_ser2net_max 1-32 (33 wrote past s_ser2net_ctxs[]),
+**				not more end-points than devices, port 1-65535.
+**				p_ser2net_tmo (default 15 s): a connection whose data are not acknowledged (or whose zero window probes
+**				are not answered) that long - a dead peer, or the RK3308 GMAC that sends a frame with a bad TCP checksum
+**				on every retransmission, the stall seen on NAPI-C - is dropped and set up again (s_network_stalled(),
+**				the worker watches <snd_una>; with a closed window: two zero window probes in a row unanswered);
+**				keepalive for an idle one. A pause of 1 s also after the peer closes or a receive error (no tight reconnect loop). Not TCP_USER_TIMEOUT: the kernel applies it
+**				to the zero window probes too, a live peer slower than the writer (mbusgw-t2r RAW on a 115200 line,
+**				64 KB writes) was dropped after 15 s and the ~256 KB in the send queue were lost.
+**				The I/O rings (serial2net.h): s_iobuf_getdata()/s_iobuf_getfree() read the counter of the other side
+**				twice (volatile), when it wrapped in between the length came out negative - an Oops in memcpy under
+**				kernel_sendmsg() (a fast echo on NAPI-C), and s_serial_write() could copy past the ring; <fl_full> was
+**				written by both sides, a full ring could look empty (4 KB lost). Now free-running <head>/<tail> with
+**				acquire/release, no flag; the worker takes both pieces of a wrap from one look (s_iobuf_getdata2()).
+**
 **
 **--
 */
@@ -141,18 +174,22 @@ module_param( p_ser2net_trace, int, S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(p_serial2net_trace, "Extensible diagnostic output ([0] = Disabled, 1 = Enabled)");
 
 static int p_ser2net_max = 1;
-module_param( p_ser2net_max, int, S_IRUGO | S_IWUSR);
+module_param( p_ser2net_max, int, S_IRUGO);						/* Read-only: the tables are built at load */
 MODULE_PARM_DESC(p_serial2net_max, "A number of preallocated serial devices (1-32)");
 
 
 static int p_ser2net_peer_nr = 0;							/* A number of array's elements */
 static char *p_ser2net_peer[SER2NET$K_MAXDEV];
-module_param_array(p_ser2net_peer, charp, &p_ser2net_peer_nr,  S_IRUGO | S_IWUSR);	/* Comma separated list of IP:port pairs */
+module_param_array(p_ser2net_peer, charp, &p_ser2net_peer_nr,  S_IRUGO);	/* Comma separated list of IP:port pairs */
 MODULE_PARM_DESC(p_serial2net_peer, "A comma-separated list of remote peers (eg: 127.0.0.1:8135,172.16.1.1:502)");
 
 
+static int p_ser2net_tmo = SER2NET$K_DEFTMO;
+module_param( p_ser2net_tmo, int, S_IRUGO);
+MODULE_PARM_DESC(p_ser2net_tmo, "Seconds without an acknowledgement or keepalive answer before a connection is dropped and set up again (0 = TCP defaults)");
+
 static int p_ser2net_hub = 0;
-module_param( p_ser2net_hub, int, S_IRUGO | S_IWUSR);
+module_param( p_ser2net_hub, int, S_IRUGO);						/* Read-only: the tables are built at load */
 MODULE_PARM_DESC(p_serial2net_hub, "Switch drive in Hub\\Server mode");
 
 
@@ -554,8 +591,9 @@ int	l_rc;
  *	$ cat /dev/bmf0 <ENTER>
  *
  */
-struct file_operations	s_ser2net$ctl_ops =
+static const struct file_operations s_ser2net$ctl_ops =
 {
+		.owner	= THIS_MODULE,					/* An open /dev/ser2net holds the module */
 	.unlocked_ioctl = s_ser2net$ctl_ioctl,
 		.open	= s_ser2net$ctl_open,
 		.release= s_ser2net$ctl_release,
@@ -581,9 +619,10 @@ int	l_rc;
 
 	if ( (l_rc  = misc_register(&s_ser2net$ctl)) )
 		{
-		$LOG(KERN_ERR, "Registerind 'misc' device failed (name=%s, minor=%d)->%d",
+		$LOG(KERN_ERR, "Registering 'misc' device failed (name=%s, minor=%d)->%d",
 		       s_ser2net$ctl.name, s_ser2net$ctl.minor, l_rc);
 
+		s_del_logent_slab();
 		return	l_rc;
 		}
 
@@ -606,11 +645,12 @@ static  int s_ser2net$ctl_shut(void)
 
 
 /*
- *   DESCRIPTION: A main thread to performs transmiting data from <ser2net> buffer to remote peer, and receiving data from remote peer
- *	to <net2ser> buffer
+ *   DESCRIPTION: The <sk_data_ready> callback of our sockets: data or a connection request has arrived, wake the worker.
+ *	It runs in softirq context: no $PUTMSG here (it allocates by GFP_KERNEL and takes a spinlock that process context
+ *	takes without disabling BH).
  *
  *   INPUTS:
- *	a_ser2net:	A context for serial device --- remote peer pair
+ *	a_sk:		The socket, <sk_user_data> is our context
  *
  *   OUTPUTS:
  *	NONE
@@ -622,25 +662,323 @@ static void s_network_sk_data_ready (struct sock *a_sk)
 {
 SER2NET$CTX	*l_ctx = a_sk->sk_user_data;
 
+	if ( !l_ctx )
+		return;
+
 	l_ctx->skread_seq += 1;							/* Count this event */
 	wake_up_interruptible_all(&l_ctx->proc_que);
-
-	$PUTMSG("<%s>: Do Wake-up for  [proc_que: %p, a_sk: %p]", l_ctx->devname, &l_ctx->proc_que, a_sk);
 }
 
+
+/*
+ *   DESCRIPTION: Set our callback on a socket (data socket or listener), the send timeout (a send to a peer that
+ *	does not read, or a connect to a dead host, must not keep the worker from kthread_stop() for long), and the
+ *	dead connection detection (keepalive: p_ser2net_tmo; the data in flight: s_network_stalled()).
+ *
+ *   INPUTS:
+ *	a_ctx:		A context
+ *	a_sock:		The socket
+ *
+ *   OUTPUTS:
+ *	NONE
+ *
+ *   RETURNS:
+ *	NONE
+ */
+static void s_network_sock_hook (
+		SER2NET$CTX	*a_ctx,
+	struct socket		*a_sock
+		)
+{
+struct sock	*l_sk = a_sock->sk;
+
+	write_lock_bh(&l_sk->sk_callback_lock);
+
+	if ( !a_ctx->sk_data_ready_orig && (l_sk->sk_data_ready != s_network_sk_data_ready) )
+		a_ctx->sk_data_ready_orig = l_sk->sk_data_ready;			/* An accepted socket inherits ours from the listener */
+
+	l_sk->sk_user_data = a_ctx;
+	l_sk->sk_data_ready = s_network_sk_data_ready;
+	write_unlock_bh(&l_sk->sk_callback_lock);
+
+	sock_set_sndtimeo(l_sk, SER2NET$K_SNDTMO);
+
+	/*
+	 * An idle peer that does not answer keepalives ends the connection with ETIMEDOUT, the worker then sets up a
+	 * new one; a connection with data in flight is watched by s_network_stalled(). No TCP_USER_TIMEOUT: the kernel
+	 * applies it to the zero window probes too and kills a live peer that reads slower than we write (a serial
+	 * line behind it) - the data in our send queue were lost.
+	 * These routines take the socket lock: not under sk_callback_lock.
+	 */
+	if ( p_ser2net_tmo > 0 )
+		{
+		sock_set_keepalive(l_sk);
+		tcp_sock_set_keepidle(l_sk, max(p_ser2net_tmo / 3, 1));
+		tcp_sock_set_keepintvl(l_sk, max(p_ser2net_tmo / 9, 1));
+		tcp_sock_set_keepcnt(l_sk, 3);
+		}
+}
+
+
+/*
+ *   DESCRIPTION: Give the socket its own callback back and release it: an orphaned socket that lingers in FIN_WAIT
+ *	must not call into the module (or into nothing after rmmod).
+ *
+ *   INPUTS:
+ *	a_ctx:		A context
+ *	a_sock:		The socket
+ *
+ *   OUTPUTS:
+ *	NONE
+ *
+ *   RETURNS:
+ *	NONE
+ */
+static void s_network_sock_close (
+		SER2NET$CTX	*a_ctx,
+	struct socket		*a_sock
+		)
+{
+struct sock	*l_sk = a_sock->sk;
+
+	write_lock_bh(&l_sk->sk_callback_lock);
+
+	l_sk->sk_user_data = NULL;
+
+	if ( a_ctx->sk_data_ready_orig )
+		l_sk->sk_data_ready = a_ctx->sk_data_ready_orig;
+
+	write_unlock_bh(&l_sk->sk_callback_lock);
+
+	sock_release(a_sock);
+}
+
+
+/*
+ *   DESCRIPTION: Sleep for some seconds, but wake up at once on kthread_stop()
+ *
+ *   INPUTS:
+ *	a_ctx:		A context
+ *	a_sec:		Seconds
+ *
+ *   OUTPUTS:
+ *	NONE
+ *
+ *   RETURNS:
+ *	NONE
+ */
+static void s_network_pause (
+		SER2NET$CTX	*a_ctx,
+			int	a_sec
+		)
+{
+	wait_event_interruptible_timeout(a_ctx->proc_que, kthread_should_stop(), a_sec * HZ);
+}
+
+
+
+/*
+ *   DESCRIPTION: Is the connection stalled ? Data sent but not acknowledged, or a zero window probe not answered,
+ *	for p_ser2net_tmo seconds: a peer that vanished, a cable pulled, a NIC that sends a frame with a bad checksum on
+ *	every retransmission. The clock starts at the first check that sees no progress (with a closed window: the second unanswered probe in a row), the probes
+ *	back off up to 120 s: a peer that dies then is found up to ~2 probe intervals + p_ser2net_tmo later. A peer that keeps its window closed but answers the probes is alive (a slow serial line
+ *	behind it, a reader stopped by flow control): it is not a stall however long it takes. Called by the worker on
+ *	every loop, the loop runs at least every ~5 s (plus a send blocked up to SER2NET$K_SNDTMO); the fields are read without the socket lock, a stale value only
+ *	moves the decision to the next loop.
+ *
+ *   INPUTS:
+ *	a_sock:		The connected socket
+ *	a_wd:		The watchdog state of the worker: the socket it belongs to, <snd_una> and the time it last moved
+ *
+ *   OUTPUTS:
+ *	a_wd:		Updated
+ *
+ *   RETURNS:
+ *	1 - the connection is stalled, 0 - it is not (or p_ser2net_tmo is 0)
+ */
+static int s_network_stalled (
+	struct socket		*a_sock,
+	SER2NET$WATCHDOG	*a_wd
+		)
+{
+struct sock	*l_sk = a_sock->sk;
+u32	l_una = READ_ONCE(tcp_sk(l_sk)->snd_una);
+
+	if ( p_ser2net_tmo <= 0 )
+		return	0;
+
+	/*
+	 * A new socket, an acknowledgement that moved <snd_una>, or nothing in flight and less than two unanswered zero
+	 * window probes in a row: progress. One lost probe (or its ACK) is not a stall: the probes back off up to 120 s
+	 * while the window stays closed, the next one may come long after p_ser2net_tmo.
+	 */
+	if ( (a_wd->sock != a_sock) || (a_wd->una != l_una)
+		|| (!READ_ONCE(tcp_sk(l_sk)->packets_out) && (READ_ONCE(inet_csk(l_sk)->icsk_probes_out) < 2)) )
+		{
+		a_wd->sock = a_sock;
+		a_wd->una = l_una;
+		a_wd->stalling = 0;
+
+		return	0;
+		}
+
+	if ( !a_wd->stalling )							/* The clock starts when a stall is seen first */
+		{
+		a_wd->stalling = 1;
+		a_wd->stamp = jiffies;
+
+		return	0;
+		}
+
+	return	time_after(jiffies, a_wd->stamp + p_ser2net_tmo * HZ);
+}
+
+
+
+/*
+ *   DESCRIPTION: Hub mode: create a TCP-listener on the <IP>:<port> of the context. The listener lives until the worker
+ *	is stopped, a new connection request wakes the worker by s_network_sk_data_ready() (as the incoming data do).
+ *
+ *   INPUTS:
+ *	a_ctx:		A context for serial device --- local end-point pair
+ *
+ *   OUTPUTS:
+ *	a_lsock:	A listening socket
+ *
+ *   RETURNS:
+ *	0 or negative error code
+ */
+static int s_network_listen (
+		SER2NET$CTX	*a_ctx,
+	struct socket		**a_lsock
+		)
+{
+struct socket *l_lsock;
+int	l_rc;
+
+	*a_lsock = NULL;
+
+	if ( 0 > (l_rc = sock_create_kern(&init_net, AF_INET, SOCK_STREAM, IPPROTO_TCP, &l_lsock)) )
+		{
+		$PUTMSG("<%s>: sock_create_kern(%pI4:%d)->%d", a_ctx->devname, &a_ctx->sk.sin_addr, ntohs(a_ctx->sk.sin_port), l_rc);
+		return	l_rc;
+		}
+
+	sock_set_reuseaddr(l_lsock->sk);						/* A restart should not wait for TIME_WAIT */
+
+	if ( 0 > (l_rc = kernel_bind(l_lsock, (void *)&a_ctx->sk, sizeof(struct sockaddr))) )
+		{
+		$PUTMSG("<%s>: kernel_bind(%pI4:%d)->%d", a_ctx->devname, &a_ctx->sk.sin_addr, ntohs(a_ctx->sk.sin_port), l_rc);
+		sock_release(l_lsock);
+		return	l_rc;
+		}
+
+	if ( 0 > (l_rc = kernel_listen(l_lsock, 1)) )
+		{
+		$PUTMSG("<%s>: kernel_listen(%pI4:%d)->%d", a_ctx->devname, &a_ctx->sk.sin_addr, ntohs(a_ctx->sk.sin_port), l_rc);
+		sock_release(l_lsock);
+		return	l_rc;
+		}
+
+	s_network_sock_hook(a_ctx, l_lsock);						/* A connection request wakes the worker */
+
+	$PUTMSG("<%s>: Listening on: %pI4:%d, sock: %p", a_ctx->devname, &a_ctx->sk.sin_addr, ntohs(a_ctx->sk.sin_port), l_lsock);
+
+	*a_lsock = l_lsock;
+
+	return	0;
+}
+
+
+/*
+ *   DESCRIPTION: Hub mode: take a pending connection from the listener without blocking. A new connection replaces
+ *	the current one: a remote master that has restarted leaves a half-dead connection, it must not lock the port.
+ *
+ *   INPUTS:
+ *	a_ctx:		A context for serial device --- local end-point pair
+ *	a_lsock:	A listening socket
+ *	a_sock:		The current data socket (NULL - no connection)
+ *
+ *   OUTPUTS:
+ *	a_sock:		The new data socket
+ *
+ *   RETURNS:
+ *	0 - a new connection has been accepted, -EAGAIN - no pending connection, or negative error code
+ */
+static int s_network_accept (
+		SER2NET$CTX	*a_ctx,
+	struct socket		*a_lsock,
+	struct socket		**a_sock
+		)
+{
+struct socket *l_sock;
+struct sockaddr_in l_peer = {0};
+int	l_rc;
+
+	if ( 0 > (l_rc = kernel_accept(a_lsock, &l_sock, O_NONBLOCK)) )
+		{
+		if ( l_rc != -EAGAIN )
+			$PUTMSG("<%s>: kernel_accept(%pI4:%d)->%d", a_ctx->devname, &a_ctx->sk.sin_addr, ntohs(a_ctx->sk.sin_port), l_rc);
+
+		return	l_rc;
+		}
+
+	if ( 0 > (l_rc = kernel_getpeername(l_sock, (struct sockaddr *) &l_peer)) )
+		$PUTMSG("<%s>: kernel_getpeername()->%d", a_ctx->devname, l_rc);
+
+	if ( *a_sock )
+		{
+		$PUTMSG("<%s>: Connection from: %pI4:%d replaces the current one, sock: %p", a_ctx->devname,
+			&l_peer.sin_addr, ntohs(l_peer.sin_port), *a_sock);
+
+		s_network_sock_close(a_ctx, *a_sock);
+		}
+
+	tcp_sock_set_nodelay(l_sock->sk);
+	s_network_sock_hook(a_ctx, l_sock);
+
+	*a_sock = l_sock;
+
+	$PUTMSG("<%s>: Accepted connection from: %pI4:%d on %pI4:%d, sock: %p", a_ctx->devname,
+		&l_peer.sin_addr, ntohs(l_peer.sin_port), &a_ctx->sk.sin_addr, ntohs(a_ctx->sk.sin_port), l_sock);
+
+	return	0;
+}
+
+
+/*
+ *   DESCRIPTION: A main thread to performs transmiting data from <ser2net> buffer to remote peer, and receiving data from remote peer
+ *	to <net2ser> buffer. Client mode: connect to the remote peer, reconnect after a failure. Hub mode (SER2NET$M_NET_HUB): listen
+ *	on the local end-point, take a connection, a new connection replaces the current one. The data I/O is the same for both modes.
+ *
+ *   INPUTS:
+ *	a_ser2net:	A context for serial device --- remote peer pair
+ *
+ *   OUTPUTS:
+ *	NONE
+ *
+ *   RETURNS:
+ *	NONE
+ */
 static int s_network_proc(void *a_data)
 {
 SER2NET$CTX	*l_ctx = (SER2NET$CTX *) a_data;
-struct socket *l_sock;
-struct kvec l_iov, l_iov2[2];								/* l_iov2: two pieces of the <ser2net> ring */
-int	l_nvec;
+struct socket *l_sock = NULL, *l_lsock = NULL;						/* l_lsock: the listener of the hub mode */
+enum {IOV$K_CHUNK1 = 0, IOV$K_CHUNK2, IOV$K_MAX};
+struct kvec l_iov[IOV$K_MAX];								/* We expect two pieces of the <ser2net> ring */
+int	l_iov_nr, l_hub, l_len2;
 struct msghdr l_msg;
 int l_rc, l_len;
 SER2NET$IOBUF	*l_iobuf;
 char	*l_ptr;
 int	l_skread_seq, l_outdata_seq;
+unsigned l_drop_seq = 0, l_drop_new, l_drop_to;
+SER2NET$WATCHDOG l_wd = {0};
 
-	$PUTMSG("<%s>: Remote link: %pI4:%d --- worker thread is started", l_ctx->devname, &l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port));
+	l_hub = (l_ctx->flags & SER2NET$M_NET_HUB);
+
+	$PUTMSG("<%s>: %s: %pI4:%d --- worker thread is started", l_ctx->devname, l_hub ? "Local end-point" : "Remote link",
+		&l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port));
 
 	l_skread_seq = l_outdata_seq = -1;
 
@@ -649,30 +987,72 @@ int	l_skread_seq, l_outdata_seq;
 		$PUTMSG("<%s>: Begin loop ...", l_ctx->devname);
 
 		/*
-		 * Is there data for remote host is configured ?
+		 * The device has been closed or opened again: drop the old <ser2net> data (we are the consumer of the ring).
+		 * Done before the mode branches, so it works also while there is no connection.
 		 */
-		if ( (!l_ctx->sk.sin_addr.s_addr) || (!l_ctx->sk.sin_port) )
+		if ( l_drop_seq != (l_drop_new = smp_load_acquire(&l_ctx->ser2net_drop_seq)) )
+			{
+			l_drop_seq = l_drop_new;
+			l_drop_to = READ_ONCE(l_ctx->ser2net_drop_to);
+
+			if ( (l_drop_to - l_ctx->ser2net.head) <= SER2NET$SZ_IOBUF )
+				smp_store_release(&l_ctx->ser2net.head, l_drop_to);
+			}
+
+		/*
+		 * Is there data for remote host is configured ? (the hub mode may listen on 0.0.0.0)
+		 */
+		if ( (!l_hub && !l_ctx->sk.sin_addr.s_addr) || (!l_ctx->sk.sin_port) )
 			{
 			/*
 			 * Nothing to do, sleep for some time ...
 			 */
-			ssleep(1);
+			s_network_pause(l_ctx, 1);
 			continue;
+			}
+
+		if ( l_hub )
+			{
+			/*
+			 * Hub mode: create the listener once, then take a pending connection (if any) on every loop
+			 */
+			if ( !l_lsock && s_network_listen(l_ctx, &l_lsock) )
+				{
+				s_network_pause(l_ctx, 3);
+				continue;
+				}
+
+			l_skread_seq = l_ctx->skread_seq;				/* Before accept: a request after it wakes the wait below */
+			s_network_accept(l_ctx, l_lsock, &l_sock);
+
+			if ( !l_sock )
+				{
+				/*
+				 * No connection: wait for a connection request only, the data in the <ser2net> ring waits for a peer
+				 */
+				wait_event_interruptible_timeout(l_ctx->proc_que,
+								(l_skread_seq != l_ctx->skread_seq) || kthread_should_stop(),
+								msecs_to_jiffies(5*1024));
+				continue;
+				}
 			}
 
 		/*
 		 * Do we need to open a network connection ?
 		 */
-		if ( !(l_ctx->flags & SER2NET$M_NET_OPEN) )
+		else if ( !l_sock )
 			{
 			if ( 0 > (l_rc = sock_create_kern(&init_net, AF_INET, SOCK_STREAM, IPPROTO_TCP, &l_sock)) )
 				{
 				$PUTMSG( "<%s>: sock_create_kern(%pI4:%d)->%d", l_ctx->devname,
 				     &l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_rc );
 
-				ssleep(3);
+				l_sock = NULL;
+				s_network_pause(l_ctx, 3);
 				continue;
 				}
+
+			s_network_sock_hook(l_ctx, l_sock);					/* The send timeout limits the connect too */
 
 			$PUTMSG("<%s>: Connecting to: %pI4:%d ...", l_ctx->devname,
 					     &l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port));
@@ -685,9 +1065,10 @@ int	l_skread_seq, l_outdata_seq;
 				$PUTMSG( "<%s>: kernel_connect(%pI4:%d)->%d, retry after %d seconds ...", l_ctx->devname,
 					     &l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_rc, 3);
 
-				sock_release(l_sock);
+				s_network_sock_close(l_ctx, l_sock);
+				l_sock = NULL;
 
-				ssleep(3);
+				s_network_pause(l_ctx, 3);
 				continue;
 				}
 			else	{
@@ -696,10 +1077,6 @@ int	l_skread_seq, l_outdata_seq;
 
 				$PUTMSG("<%s>: Connected to: %pI4:%d, sock:%p", l_ctx->devname,
 					&l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_sock);
-
-				l_ctx->flags |= SER2NET$M_NET_OPEN;
-				l_sock->sk->sk_user_data = l_ctx;
-				l_sock->sk->sk_data_ready = s_network_sk_data_ready;
 				}
 			}
 
@@ -710,30 +1087,43 @@ int	l_skread_seq, l_outdata_seq;
 		 * Do main I/O from serial's buffer to socket and back
 		 */
 		l_iobuf = &l_ctx->ser2net;
-		if ( (l_len = s_iobuf_getdata(l_iobuf, &l_ptr)) )		/* Is there something to send over network ? */
+
+		if ( (l_len = s_iobuf_getdata2(l_iobuf, &l_ptr, &l_len2)) )	/* Is there something to send over network ? */
 			{
-			l_iov2[0].iov_base = l_ptr;
-			l_iov2[0].iov_len  = l_len;
-			l_nvec = 1;
+			l_iov[IOV$K_CHUNK1].iov_base = l_ptr;			/* We expect at least one chunk of data from the ring to be sent */
+			l_iov[IOV$K_CHUNK1].iov_len  = l_len;
+			l_iov_nr = 1;
 
 			/*
 			 * The data wraps around the end of the ring: send both pieces by one kernel_sendmsg(), so a frame goes
 			 * as one TCP segment, a second small send would be held by the TCP autocorking until TX completion.
+			 * Both lengths come from one look at <tail> (s_iobuf_getdata2()), the writer moves it at the same time.
 			 */
-			if ( (l_iobuf->head + l_len == SER2NET$SZ_IOBUF) && (l_iobuf->tail > 0) && (l_iobuf->tail <= l_iobuf->head) )
+			if ( l_len2 )
 				{
-				l_iov2[1].iov_base = l_iobuf->data;
-				l_iov2[1].iov_len  = l_iobuf->tail;
-				l_len += l_iobuf->tail;
-				l_nvec = 2;
+				l_iov[IOV$K_CHUNK2].iov_base = l_iobuf->data;
+				l_iov[IOV$K_CHUNK2].iov_len  = l_len2;
+				l_len += l_len2;					/* Count size of data in the second chunk */
+				l_iov_nr += 1;
 				}
 
 			memset(&l_msg, 0, sizeof(l_msg));
 
-			if ( 0 > (l_rc = kernel_sendmsg(l_sock, &l_msg, l_iov2, l_nvec, l_len)) )
+			if ( 0 > (l_rc = kernel_sendmsg(l_sock, &l_msg, l_iov, l_iov_nr, l_len)) )
 				{
 				$PUTMSG("<%s>: Sending to: %pI4:%d, sock: %p --- failed, errno: %d", l_ctx->devname,
 						&l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_sock, l_rc);
+
+				if ( (l_rc != -EAGAIN) && (l_rc != -EINTR) && (l_rc != -ERESTARTSYS) && (l_rc != -ENOMEM) && (l_rc != -ENOBUFS) )
+					{
+					s_network_sock_close(l_ctx, l_sock);		/* A dead connection: do not spin on it */
+					l_sock = NULL;
+
+					if ( !l_hub )
+						s_network_pause(l_ctx, 1);		/* A peer that accepts and resets: no tight reconnect loop */
+
+					continue;
+					}
 				}
 			else	{
 				s_iobuf_adjdata(l_iobuf, l_rc);
@@ -748,14 +1138,17 @@ int	l_skread_seq, l_outdata_seq;
 		l_iobuf = &l_ctx->net2ser;
 		if ( (l_len = s_iobuf_getfree(l_iobuf, &l_ptr)) )		/* Is there something from the network ? */
 			{
-			l_iov.iov_base = l_ptr;
-			l_iov.iov_len  = l_len;
+			l_iov[IOV$K_CHUNK1].iov_base = l_ptr;			/* We expect at least one chunk of data from the ring  to be sent */
+			l_iov[IOV$K_CHUNK1].iov_len  = l_len;
+			l_iov_nr = 1;						/* We always use first element of IOV */
 
 			memset(&l_msg, 0, sizeof(l_msg));
 
-			if ( 0 < (l_rc = kernel_recvmsg(l_sock, &l_msg, &l_iov, 1, l_len, MSG_PEEK | MSG_DONTWAIT)) )
-				{
-				if ( 0 > (l_rc = kernel_recvmsg(l_sock, &l_msg, &l_iov, 1, l_len, 0)) )
+
+										/* Try to quickly peek for data */
+			if ( 0 < (l_rc = kernel_recvmsg(l_sock, &l_msg, l_iov, l_iov_nr, l_len, MSG_PEEK | MSG_DONTWAIT)) )
+				{						/* There is ready data to be read ! */
+				if ( 0 > (l_rc = kernel_recvmsg(l_sock, &l_msg, l_iov, l_iov_nr, l_len, 0)) )
 					{
 					$PUTMSG("<%s>: Receiving from: %pI4:%d, sock: %p --- failed, errno: %d", l_ctx->devname,
 							&l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_sock, l_rc);
@@ -784,18 +1177,34 @@ int	l_skread_seq, l_outdata_seq;
 							&l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_rc);
 						}
 
-					sock_release(l_sock);
-					l_ctx->flags &= (~SER2NET$M_NET_OPEN);
+					s_network_sock_close(l_ctx, l_sock);
+					l_sock = NULL;
+
+					if ( !l_hub )
+						s_network_pause(l_ctx, 1);		/* A peer that accepts and closes: no tight reconnect loop */
+
+					continue;
 					}
 				}
 			}
 
-		if ( s_iobuf_getdata(l_iobuf, &l_ptr) )		/* Is there something to send to serial's reader ? */
+		if ( s_iobuf_isdata(l_iobuf) )				/* Is there something to send to serial's reader ? */
 			{
 			l_ctx->indata_seq[SER2NET$K_SEQ_CUR] += 1;
 			wake_up_interruptible(&l_ctx->readq);
 
 			$PUTMSG("<%s>: Do Wake-up for  [readq: %p]", l_ctx->devname, &l_ctx->readq);
+			}
+
+		if ( l_sock && s_network_stalled(l_sock, &l_wd) )
+			{
+			$PUTMSG("<%s>: %pI4:%d, sock: %p --- no acknowledgement for %d seconds, close connection", l_ctx->devname,
+					&l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_sock, p_ser2net_tmo);
+
+			s_network_sock_close(l_ctx, l_sock);
+			l_sock = NULL;
+
+			continue;						/* The client mode connects again at once, the hub waits */
 			}
 
 		$PUTMSG("<%s>: Hibernate ...", l_ctx->devname);
@@ -804,7 +1213,8 @@ int	l_skread_seq, l_outdata_seq;
 							(
 							(l_skread_seq != l_ctx->skread_seq)
 							|| (l_outdata_seq != l_ctx->outdata_seq)
-							|| (s_iobuf_isdata(&l_ctx->ser2net) > 0) )
+							|| (s_iobuf_isdata(&l_ctx->ser2net) > 0)
+							|| kthread_should_stop() )
 							, msecs_to_jiffies(5*1024));
 
 		$PUTMSG("<%s>: Woke-up, l_rc: %d [skread_seq: %d, indata_seq: %d, outdata_seq: %d, net2ser: %s, ser2net: %s]",
@@ -821,237 +1231,16 @@ int	l_skread_seq, l_outdata_seq;
 		l_outdata_seq = l_ctx->outdata_seq;
 		}
 
-	if ( l_ctx->flags & SER2NET$M_NET_OPEN )
-		sock_release(l_sock);
+	if ( l_sock )
+		s_network_sock_close(l_ctx, l_sock);
+
+	if ( l_lsock )
+		s_network_sock_close(l_ctx, l_lsock);
 
 	$PUTMSG("<%s>: task: %p --- terminated", l_ctx->devname, l_ctx->net_task);
 
 	return 0;
 }
-
-
-
-
-
-
-/*
- *   DESCRIPTION: A server thread. Start listener on specified <IP>:<port, wait and ccept network connection request,
- *	performs bidirectional data send\receive.
- *
- *   INPUTS:
- *	a_ser2net:	A context for serial device --- <IP>:<port> pair to bind socket
- *
- *   OUTPUTS:
- *	NONE
- *
- *   RETURNS:
- *	NONE
- */
-static int s_network_hub_proc(void *a_data)
-{
-SER2NET$CTX	*l_ctx = (SER2NET$CTX *) a_data;
-struct socket *l_sock, *l_sock_clnt;
-struct kvec l_iov;
-struct msghdr l_msg;
-int l_rc, l_len, l_do_loop_flag;
-SER2NET$IOBUF	*l_iobuf;
-char	*l_ptr;
-
-	$PUTMSG("<%s>: Listen on: %pI4:%d --- worker thread is started", l_ctx->devname, &l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port));
-
-
-	for ( l_do_loop_flag = 0;  !kthread_should_stop(); l_do_loop_flag = 0 )
-		{
-		/*
-		 * Is there data for remote host is configured ?
-		 */
-		if ( (!l_ctx->sk.sin_addr.s_addr) || (!l_ctx->sk.sin_port) )
-			{
-			/*
-			 * Nothing to do, sleep for some time ...
-			 */
-			ssleep(1);
-			continue;
-			}
-
-		/*
-		 * Do we need to open a network connection ?
-		 */
-		if ( !(l_ctx->flags & SER2NET$M_NET_OPEN) )
-			{
-			if ( 0 > (l_rc = sock_create_kern(&init_net, AF_INET, SOCK_STREAM, IPPROTO_TCP, &l_sock)) )
-				{
-				$PUTMSG("<%s>: sock_create_kern(%pI4:%d)->%d", l_ctx->devname,
-				     &l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_rc );
-
-				ssleep(3);
-				continue;
-				}
-
-		$PUTMSG("<%s>: Listening on: %pI4:%d ...", l_ctx->devname,
-					     &l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port));
-
-
-			if ( 0 > (l_rc = kernel_bind(l_sock, (void *)&l_ctx->sk, sizeof(struct sockaddr))) )
-				{
-				/*
-				 * Error ? Ok, log this situation, sleep, and will try again ...
-				 */
-				$PUTMSG( "<%s>: kernel_bind(%pI4:%d)->%d, retry after %d seconds ...", l_ctx->devname,
-					     &l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_rc, 3);
-
-				sock_release(l_sock);
-
-				ssleep(3);
-				continue;
-				}
-
-			if ( 0 > (l_rc = kernel_listen(l_sock, 1)) )
-				{
-				/*
-				 * Error ? Ok, log this situation, sleep, and will try again ...
-				 */
-				$PUTMSG( "<%s>: kernel_listen(%pI4:%d)->%d, retry after %d seconds ...", l_ctx->devname,
-					     &l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_rc, 3);
-
-				sock_release(l_sock);
-
-				ssleep(3);
-				continue;
-				}
-
-			if (0 > (l_rc = kernel_accept(l_sock, &l_sock_clnt, 0)) )
-				{
-				/*
-				 * Error ? Ok, log this situation, sleep, and will try again ...
-				 */
-				$PUTMSG( "<%s>: kernel_accept(%pI4:%d)->%d, retry after %d seconds ...", l_ctx->devname,
-					     &l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_rc, 3);
-
-				sock_release(l_sock);
-
-				ssleep(3);
-				continue;
-				}
-			else	{
-				tcp_sock_set_nodelay(l_sock->sk);
-
-
-				$PUTMSG("<%s>: Connected to: %pI4:%d, sock:%p", l_ctx->devname,
-					&l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_sock);
-
-				l_ctx->flags |= SER2NET$M_NET_OPEN;
-				l_sock->sk->sk_user_data = l_ctx;
-				l_sock->sk->sk_data_ready = s_network_sk_data_ready;
-				}
-			}
-
-
-		/*
-		 * Do main I/O from serial's buffer to socket and back
-		 */
-		l_iobuf = &l_ctx->ser2net;
-		//$PUTMSG("<%s>: l_iobuf[%p, head: %d, tail: %d]", l_ctx->devname, l_iobuf, l_iobuf->head, l_iobuf->tail);
-		if ( (l_len = s_iobuf_getdata(l_iobuf, &l_ptr)) )		/* Is there something to send over network ? */
-			{
-			l_iov.iov_base = l_ptr;
-			l_iov.iov_len  = l_len;
-
-			memset(&l_msg, 0, sizeof(l_msg));
-
-			if ( 0 > (l_rc = kernel_sendmsg(l_sock, &l_msg, &l_iov, 1, l_len)) )
-				{
-				$PUTMSG( "<%s>: Sending to: %pI4:%d, sock: %p --- failed, errno: %d", l_ctx->devname,
-						&l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_sock, l_rc);
-				}
-			else	{
-				s_iobuf_adjdata(l_iobuf, l_rc);
-				l_do_loop_flag = 1;
-
-				$PUTMSG("<%s>: Sent %d (from %d) octets", l_ctx->devname, l_rc, l_len);
-				}
-			}
-
-
-		l_iobuf = &l_ctx->net2ser;
-		//$PUTMSG("<%s>: l_iobuf[%p, head: %d, tail: %d]", l_ctx->devname, l_iobuf, l_iobuf->head, l_iobuf->tail);
-		if ( (l_len = s_iobuf_getfree(l_iobuf, &l_ptr)) )		/* Is there something to send over network ? */
-			{
-			l_iov.iov_base = l_ptr;
-			l_iov.iov_len  = l_len;
-
-			memset(&l_msg, 0, sizeof(l_msg));
-
-			if ( 0 < (l_rc = kernel_recvmsg(l_sock, &l_msg, &l_iov, 1, l_len, MSG_PEEK | MSG_DONTWAIT)) )
-				{
-				$PUTMSG("<%s>: l_rc: %d", l_ctx->devname, l_rc);
-
-				if ( 0 > (l_rc = kernel_recvmsg(l_sock, &l_msg, &l_iov, 1, l_len, 0)) )
-					{
-					$PUTMSG( "<%s>: Receiving from: %pI4:%d, sock: %p --- failed, errno: %d", l_ctx->devname,
-							&l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_sock, l_rc);
-					}
-				else	{
-					s_iobuf_adjfree(l_iobuf, l_rc);
-					l_do_loop_flag = 1;
-					wake_up_interruptible(&l_ctx->proc_que);
-
-					$PUTMSG("<%s>: Rcvd %d octets", l_ctx->devname, l_rc);
-					}
-				}
-			else	{
-				if ( (l_rc == -EAGAIN) || (l_rc == -EWOULDBLOCK) )
-					{
-					/* It's OK, Just no data to read */
-					}
-				else	{
-					if ( l_rc == 0 )
-						{
-						$PUTMSG("<%s>: Remote peer: %pI4:%d, sock: %p --- close connection", l_ctx->devname,
-								&l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_sock);
-						}
-					else	{
-						$PUTMSG( "<%s>: kernel_recvmsg(%pI4:%d, MSG_PEEK | MSG_DONTWAIT)->%d", l_ctx->devname,
-							&l_ctx->sk.sin_addr, ntohs(l_ctx->sk.sin_port), l_rc);
-						}
-
-					sock_release(l_sock);
-					l_ctx->flags &= (~SER2NET$M_NET_OPEN);
-					}
-				}
-			}
-
-
-		if ( l_do_loop_flag )
-			continue;
-
-		l_rc = wait_event_interruptible_timeout(l_ctx->readq,
-							(s_iobuf_isdata(&l_ctx->net2ser) > 0)
-							, msecs_to_jiffies(5*1024));
-		}
-
-	if ( l_ctx->flags & SER2NET$M_NET_OPEN )
-		sock_release(l_sock);
-
-	$PUTMSG("<%s>: task: %p --- terminated", l_ctx->devname, l_ctx->net_task);
-
-	return 0;
-}
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 
@@ -1080,7 +1269,30 @@ char	*l_ptr;
  *   RETURNS:
  *	<errno>
  */
-static struct mutex s_open_close_mutex;
+/*
+ *   DESCRIPTION: Ask the worker to drop the data in the <ser2net> ring up to its current <tail>. Called by the producer
+ *	side (open/release, under s_open_close_mutex) while no write() runs, so nothing written later is dropped.
+ *
+ *   INPUTS:
+ *	a_ctx:		A context
+ *
+ *   OUTPUTS:
+ *	NONE
+ *
+ *   RETURNS:
+ *	NONE
+ */
+static void s_ser2net_drop (
+		SER2NET$CTX	*a_ctx
+		)
+{
+	WRITE_ONCE(a_ctx->ser2net_drop_to, READ_ONCE(a_ctx->ser2net.tail));
+	smp_store_release(&a_ctx->ser2net_drop_seq, a_ctx->ser2net_drop_seq + 1);
+	wake_up_interruptible(&a_ctx->proc_que);
+}
+
+
+static DEFINE_MUTEX(s_open_close_mutex);
 static int s_serial_open(struct inode *a_inode, struct file *a_filp)
 {
 int l_rc;
@@ -1112,8 +1324,13 @@ SER2NET$CTX	*l_ctx;
 				}
 
 			l_ctx->flags |= SER2NET$M_SER_OPEN;
-			memset(&l_ctx->ser2net , 0, sizeof(l_ctx->ser2net));
-			memset(&l_ctx->net2ser , 0, sizeof(l_ctx->net2ser));
+
+			/*
+			 * Drop the data of the previous open, each ring by its consumer (the rings are not reset under the worker):
+			 * <net2ser> - we are its consumer; <ser2net> - ask the worker, up to the <tail> before our first write
+			 */
+			smp_store_release(&l_ctx->net2ser.head, smp_load_acquire(&l_ctx->net2ser.tail));
+			s_ser2net_drop(l_ctx);
 
 			l_rc = 0;
 
@@ -1146,8 +1363,11 @@ SER2NET$CTX	*l_ctx;
 	if ( (l_ctx->flags & SER2NET$M_SER_OPEN) )
 		l_ctx->flags &=  (~SER2NET$M_SER_OPEN);
 
-	s_iobuf_reset(&l_ctx->net2ser);
-	s_iobuf_reset(&l_ctx->ser2net);
+	/*
+	 * The rings are not reset here (the worker may be using them): ask the worker to drop the unsent data, a stale
+	 * request must not reach the line when a peer connects later
+	 */
+	s_ser2net_drop(l_ctx);
 
 	l_ctx->outdata_seq = 0;
 	l_ctx->indata_seq[SER2NET$K_SEQ_CUR] = 0;
@@ -1165,7 +1385,7 @@ SER2NET$CTX	*l_ctx;
 
 /*
  *   DESCRIPTION: Read data has been received from network leg.
- *	Be advised that we use variant: single producer - cingle consumer, so we don't need lock anything
+ *	Be advised that we use variant: single producer - single consumer, so we don't need lock anything
  *
  *   INPUTS:
  *	a_filp:
@@ -1321,52 +1541,52 @@ char	*l_ptr;
 
 
 static const struct termios s_default_termios = {
-    /* c_iflag – флаги ввода */
-    .c_iflag = (IGNBRK |   /* игнорировать BREAK как сигнал */
-		BRKINT |   /* генерировать SIGINT при BREAK */
-		IGNPAR |   /* игнорировать паритетные ошибки */
-		ICRNL  |   /* перевод CR в NL */
-		IXON   |   /* включить XON/XOFF (output) */
-		IXOFF),    /* включить XON/XOFF (input) */
+    /* c_iflag - input flags */
+    .c_iflag = (IGNBRK |   /* ignore BREAK as a signal */
+		BRKINT |   /* generate SIGINT on BREAK */
+		IGNPAR |   /* ignore parity errors */
+		ICRNL  |   /* translate CR to NL */
+		IXON   |   /* enable XON/XOFF (output) */
+		IXOFF),    /* enable XON/XOFF (input) */
 
-    /* c_oflag – флаги вывода */
-    .c_oflag = (OPOST |    /* включить постобработку вывода */
-		ONLCR),    /* перевод NL в CR‑NL */
+    /* c_oflag - output flags */
+    .c_oflag = (OPOST |    /* enable output post-processing */
+		ONLCR),    /* translate NL to CR-NL */
 
-    /* c_cflag – флаги управления */
-    .c_cflag = (CS8   |    /* 8‑битные данные */
-		CREAD |    /* включить приём */
-		HUPCL),    /* «hang up» при закрытии */
+    /* c_cflag - control flags */
+    .c_cflag = (CS8   |    /* 8-bit data */
+		CREAD |    /* enable the receiver */
+		HUPCL),    /* hang up on close */
 
-    /* c_lflag – локальные флаги */
-    .c_lflag = (ICANON |  /* канонический ввод */
-		ECHO   |  /* эхо вводимых символов */
-		ECHOE  |  /* эхо стирания (ERASE) */
-		ECHOK  |  /* эхо «kill line» */
-		ECHONL |  /* эхо NL */
-		ISIG),    /* обработка сигналов (INTR, QUIT, SUSP) */
+    /* c_lflag - local flags */
+    .c_lflag = (ICANON |  /* canonical input */
+		ECHO   |  /* echo input characters */
+		ECHOE  |  /* echo ERASE */
+		ECHOK  |  /* echo KILL (kill line) */
+		ECHONL |  /* echo NL */
+		ISIG),    /* signal characters (INTR, QUIT, SUSP) */
 
-    .c_line  = N_TTY,      /* стандартный line‑discipline */
+    .c_line  = N_TTY,      /* the standard line discipline */
 
-    /* c_cc – управляющие символы (NCCS = 32) */
+    /* c_cc - control characters (NCCS = 32) */
     .c_cc[VINTR]    = 0x03,   /* Ctrl‑C */
     .c_cc[VQUIT]    = 0x1C,   /* Ctrl‑\ */
     .c_cc[VERASE]   = 0x7F,   /* DEL */
     .c_cc[VKILL]    = 0x15,   /* Ctrl‑U */
     .c_cc[VEOF]     = 0x04,   /* Ctrl‑D */
-    .c_cc[VTIME]    = 0,      /* таймаут (не используется в каноническом режиме) */
-    .c_cc[VMIN]     = 1,      /* минимум 1 байт */
-    .c_cc[VSWTC]    = 0,      /* (не используется) */
+    .c_cc[VTIME]    = 0,      /* timeout (not used in canonical mode) */
+    .c_cc[VMIN]     = 1,      /* at least 1 octet */
+    .c_cc[VSWTC]    = 0,      /* (not used) */
     .c_cc[VSTART]   = 0x11,   /* Ctrl‑Q */
     .c_cc[VSTOP]    = 0x13,   /* Ctrl‑S */
     .c_cc[VSUSP]    = 0x1A,   /* Ctrl‑Z */
-    .c_cc[VEOL]     = 0,      /* (не используется) */
-    .c_cc[VEOL2]    = 0,      /* (не используется) */
+    .c_cc[VEOL]     = 0,      /* (not used) */
+    .c_cc[VEOL2]    = 0,      /* (not used) */
     .c_cc[VREPRINT] = 0x12,   /* Ctrl‑R */
     .c_cc[VDISCARD] = 0x0F,   /* Ctrl‑O */
     .c_cc[VWERASE]  = 0x17,   /* Ctrl‑W */
     .c_cc[VLNEXT]   = 0x16,   /* Ctrl‑V */
-    .c_cc[VEOL]     = 0,      /* (повтор, оставлен для совместимости) */
+    .c_cc[VEOL]     = 0,      /* (repeated, kept for compatibility) */
 };
 
 
@@ -1422,6 +1642,7 @@ struct tty_struct *l_tty;
 }
 
 static const struct file_operations s_serial_fops = {
+		.owner	= THIS_MODULE,
 		.open	= s_serial_open,
 		.release= s_serial_release,
 		.read	= s_serial_read,
@@ -1430,10 +1651,63 @@ static const struct file_operations s_serial_fops = {
 	.unlocked_ioctl	= s_serial_ioctl
 };
 
+/*
+ *   DESCRIPTION: Stop the workers and remove the devices of the first <a_nr> contexts (all of them created by
+ *	s_ser2net_ctxs_init()), then the device class. Used by the module exit and by a failed load.
+ *
+ *   INPUTS:
+ *	a_nr:		A number of fully created contexts
+ *
+ *   OUTPUTS:
+ *	NONE
+ *
+ *   RETURNS:
+ *	NONE
+ */
+static void s_ser2net_ctxs_shut (
+			int	a_nr
+		)
+{
+SER2NET$CTX	*l_ctx = s_ser2net_ctxs;
+int	l_rc;
+
+	for ( int i = 0; i < a_nr; i++, l_ctx++)
+		{
+		if ( l_ctx->net_task && (l_rc = kthread_stop(l_ctx->net_task)) )
+			$LOG(KERN_ERR, "kthread_stop(<%s>:%p)->%d", l_ctx->devname, l_ctx->net_task, l_rc);
+
+		l_ctx->net_task = NULL;
+
+		device_destroy(s_class, l_ctx->devt);
+		cdev_del(&l_ctx->scdev);
+		unregister_chrdev_region(l_ctx->devt, 1);
+		}
+
+	class_destroy(s_class);
+}
+
+
+/*
+ *   DESCRIPTION: Create the device class, then for every context: a char device /dev/ser2netNN and its network worker.
+ *	On a failure everything created so far is removed again.
+ *
+ *   INPUTS:
+ *	NONE
+ *
+ *   IMPLICIT INPUTS:
+ *	p_ser2net_max
+ *
+ *   OUTPUTS:
+ *	NONE
+ *
+ *   RETURNS:
+ *	0 or negative error code
+ */
 static int s_ser2net_ctxs_init (void)
 {
-int l_rc;
+int l_rc = 0, i;
 SER2NET$CTX	*l_ctx;
+struct device	*l_dev;
 
 	l_ctx = s_ser2net_ctxs;
 
@@ -1442,50 +1716,46 @@ SER2NET$CTX	*l_ctx;
 	if (IS_ERR(s_class))
 		{
 		l_rc = PTR_ERR(s_class);
-		class_destroy(s_class);
 
 		$LOG(KERN_ERR, "class_create(%s)->%d", SER2NET$T_DEVNAME, l_rc);
 		return	l_rc;
 		}
 
 
-	for ( int i = 0; i < p_ser2net_max; i++, l_ctx++)
+	for ( i = 0; i < p_ser2net_max; i++, l_ctx++)
 		{
 		/*
 		 * Generate device name like: ser2net00, ser2net01 ...
 		 */
-		l_rc = snprintf(l_ctx->devname, SER2NET$SZ_DEVNAME, SER2NET$T_DEVNAME "%02d", i);
+		snprintf(l_ctx->devname, SER2NET$SZ_DEVNAME, SER2NET$T_DEVNAME "%02d", i);
+
+		init_waitqueue_head(&l_ctx->proc_que);
+		init_waitqueue_head(&l_ctx->readq);
 
 		if ( (l_rc = alloc_chrdev_region(&l_ctx->devt, 0, 1, SER2NET$T_DEVNAME)) )
+			{
+			$LOG(KERN_ERR, "alloc_chrdev_region(<%s>)->%d", l_ctx->devname, l_rc);
 			break;
+			}
 
 		cdev_init(&l_ctx->scdev, &s_serial_fops);
 		l_ctx->scdev.owner = THIS_MODULE;
 
 		if ( (l_rc = cdev_add(&l_ctx->scdev, l_ctx->devt, 1)) )
-			break;
-
-
-		if ( IS_ERR(device_create(s_class, NULL, l_ctx->devt, l_ctx, l_ctx->devname)) )
 			{
-			l_rc = -ENOMEM;
+			$LOG(KERN_ERR, "cdev_add(<%s>)->%d", l_ctx->devname, l_rc);
+			unregister_chrdev_region(l_ctx->devt, 1);
+			break;
+			}
+
+		if ( IS_ERR(l_dev = device_create(s_class, NULL, l_ctx->devt, l_ctx, l_ctx->devname)) )
+			{
+			l_rc = PTR_ERR(l_dev);
+			$LOG(KERN_ERR, "device_create(<%s>)->%d", l_ctx->devname, l_rc);
 			cdev_del(&l_ctx->scdev);
+			unregister_chrdev_region(l_ctx->devt, 1);
 			break;
 			}
-
-
-		init_waitqueue_head(&l_ctx->proc_que);
-		init_waitqueue_head(&l_ctx->readq);
-
-#if 0
-		{/* Just for debug purpose set parameters for ser2net00 link */
-		if ( i == 0 )
-			{
-			l_ctx->sk.sin_addr.s_addr = $IPv4_ADDR(127, 0, 0, 1);
-			l_ctx->sk.sin_family = AF_INET;
-			l_ctx->sk.sin_port = htons(8135);
-			}
-#endif
 
 		/*
 		 * Create worker thread to hand network I/O operations
@@ -1494,13 +1764,19 @@ SER2NET$CTX	*l_ctx;
 		if (IS_ERR(l_ctx->net_task))
 			{
 			l_rc = PTR_ERR(l_ctx->net_task);
+			l_ctx->net_task = NULL;
 			$LOG(KERN_ERR, "kthread_run(%p, %s)->%d", l_ctx, l_ctx->devname, l_rc);
+			device_destroy(s_class, l_ctx->devt);
+			cdev_del(&l_ctx->scdev);
+			unregister_chrdev_region(l_ctx->devt, 1);
 			break;
 			}
 
 		$LOG(KERN_INFO, "Created ser2net context for <%s>, ser2net: %p, task: %p", l_ctx->devname, l_ctx, l_ctx->net_task);
 		}
 
+	if ( l_rc )
+		s_ser2net_ctxs_shut(i);						/* The contexts before the failed one */
 
 	return	l_rc;
 }
@@ -1511,6 +1787,7 @@ SER2NET$CTX	*l_ctx;
 static int __init s_module_init(void)
 {
 int	l_rc;
+unsigned l_port;
 char	*l_cp;
 
 	$LOG(KERN_INFO, __MODULE__ " Rev: " __IDENT__ " %s", s_author_desc);
@@ -1518,6 +1795,25 @@ char	*l_cp;
 	$SHOW_INT(p_ser2net_trace);
 	$SHOW_INT(p_ser2net_max);
 	$SHOW_INT(p_ser2net_peer_nr);
+	$SHOW_INT(p_ser2net_tmo);
+
+	if ( (p_ser2net_max < 1) || (p_ser2net_max > SER2NET$K_MAXDEV) )		/* s_ser2net_ctxs[] has SER2NET$K_MAXDEV entries */
+		{
+		$LOG(KERN_ERR, "p_ser2net_max=%d is out of range 1-%d", p_ser2net_max, SER2NET$K_MAXDEV);
+		return	-EINVAL;
+		}
+
+	if ( (p_ser2net_tmo < 0) || (p_ser2net_tmo > 3600) )
+		{
+		$LOG(KERN_ERR, "p_ser2net_tmo=%d is out of range 0-3600", p_ser2net_tmo);
+		return	-EINVAL;
+		}
+
+	if ( p_ser2net_peer_nr > p_ser2net_max )
+		{
+		$LOG(KERN_ERR, "p_ser2net_peer has %d end-points for %d devices", p_ser2net_peer_nr, p_ser2net_max);
+		return	-EINVAL;
+		}
 
 	for (int i = 0; i < p_ser2net_peer_nr; i++)
 		{
@@ -1527,10 +1823,10 @@ char	*l_cp;
 			return	-EINVAL;
 			}
 
-		l_rc = l_cp - p_ser2net_peer[i];				/* Convert IP-address part into internal representative */
-		*l_cp = '\0';
+		*l_cp = '\0';								/* Convert IP-address part into internal representative */
 
-		if ( !(s_ser2net_ctxs[i].sk.sin_addr.s_addr = in_aton(p_ser2net_peer[i])) )
+		if ( !in4_pton(p_ser2net_peer[i], -1, (u8 *) &s_ser2net_ctxs[i].sk.sin_addr.s_addr, -1, NULL)
+			|| (!s_ser2net_ctxs[i].sk.sin_addr.s_addr && !p_ser2net_hub) )	/* Hub: 0.0.0.0 is all interfaces */
 			{
 			$LOG(KERN_ERR, "Illformed/illegal end-point: <%s> --- expect: <IP>:<port> pair", p_ser2net_peer[i]);
 			return	-EINVAL;
@@ -1538,15 +1834,16 @@ char	*l_cp;
 
 		l_cp += 1;							/* Convert TCP-port part to NBO */
 
-		if ( (kstrtouint(l_cp, 10, &l_rc)) )
+		if ( kstrtouint(l_cp, 10, &l_port) || !l_port || (l_port > 65535) )
 			{
 			$LOG(KERN_ERR, "Illformed/illegal end-point: <%s> --- expect: <IP>:<port> pair", p_ser2net_peer[i]);
-			return	l_rc;
+			return	-EINVAL;
 			}
 
-		s_ser2net_ctxs[i].sk.sin_port =  htons(l_rc);
+		s_ser2net_ctxs[i].sk.sin_port =  htons(l_port);
 		s_ser2net_ctxs[i].sk.sin_family = AF_INET;
-		s_ser2net_ctxs[i].flags |= (SER2NET$M_NET_HUB & p_ser2net_hub);
+		if ( p_ser2net_hub )
+			s_ser2net_ctxs[i].flags |= SER2NET$M_NET_HUB;
 		}
 
 
@@ -1559,6 +1856,7 @@ char	*l_cp;
 	if ( (l_rc = s_ser2net_ctxs_init()) )
 		{
 		$LOG(KERN_ERR, "Initialization of context failed, errno: %d", l_rc);
+		s_ser2net$ctl_shut();
 		return	l_rc;
 		}
 
@@ -1571,24 +1869,7 @@ char	*l_cp;
 
 static void __exit s_module_exit(void)
 {
-SER2NET$CTX	*l_ctx;
-int	l_rc;
-
-	l_ctx = s_ser2net_ctxs;
-
-	for ( int i = 0; i < p_ser2net_max; i++, l_ctx++)
-		{
-		device_destroy(s_class, l_ctx->devt);
-
-		cdev_del(&l_ctx->scdev);
-		unregister_chrdev_region(l_ctx->devt, 1);
-
-		if ( l_ctx->net_task && (l_rc = kthread_stop(l_ctx->net_task)) )
-			$LOG(KERN_ERR, "kthread_stop(<%s:%p)->%d", l_ctx->devname, l_ctx->net_task, l_rc);
-
-		}
-
-	class_destroy(s_class);
+	s_ser2net_ctxs_shut(p_ser2net_max);
 	s_ser2net$ctl_shut();
 
 	$LOG(KERN_INFO, "Unloaded");

@@ -12,3 +12,15 @@ CMakeFiles/
 *.order
 build/
 .qtcreator/
+# Qt Creator generic project
+serial2net.creator
+serial2net.creator.user*
+serial2net.cflags
+serial2net.cxxflags
+serial2net.config
+serial2net.files
+serial2net.includes
+# kbuild
+Module.symvers
+*.mod
+*.mod.c

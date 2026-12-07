@@ -33,12 +33,18 @@ $ insmod ./serial2net.ko [p1=<value] [p2=<value] ...
 | p_ser2net_max=\<number\>	| A number of serial devices, p_ser2net_max=4 will create /dev/ser2net00 ... /dev/ser2net03
 | p_ser2net_trace		| Enable extensible diagnostic output for debug and troubleshooting purpose
 | p_ser2net_peer		| A coma-separated list of host:port pairs, should be corresponding to number of \<ser2netXX\> devices.
-| p_ser2net_hub			| Switch driver to Hub\Server mode, in this case \<p_ser2net_peer\> defines  local end-points (TCP-listeners) to accept remote connections.
+| p_ser2net_hub			| Switch driver to Hub\Server mode, in this case \<p_ser2net_peer\> defines  local end-points (TCP-listeners) to accept remote connections (`0.0.0.0:<port>` - all interfaces). One connection per device, a new connection replaces the current one: any TCP connect to the port (a scanner, a health check) ends the live session, keep the port behind a firewall.
+| p_ser2net_tmo=\<seconds\>	| Dead connection detection, default 15: data not acknowledged that long (found within ~10 s more), or a peer that does not answer keepalives, ends the connection and a new one is set up (client: reconnect; hub: wait for a new connection). 0 = TCP defaults (a dead connection may hang for many minutes). A peer that only reads slowly (its TCP window closed, a slow serial line behind it) is not dropped. While its window stays closed a dead peer is found later: two unanswered zero window probes in a row, which back off up to 120 s, plus the timeout.
 
 ###	Example of usage
 ####	Load LKM to create 2 pseduo-serial devices:
 ```
 insmod ./serial2net.ko p_ser2net_max=2 p_ser2net_peer="127.0.0.1:8135,172.16.1.1:502"
+```
+
+####	Hub mode: wait for connections on all interfaces, port 8135 -> /dev/ser2net00
+```
+insmod ./serial2net.ko p_ser2net_max=1 p_ser2net_hub=1 p_ser2net_peer="0.0.0.0:8135"
 ```
 
 ####	Check presence
@@ -100,6 +106,13 @@ root@devuan4-sysman:/sysman/Works/DOK/serial2net# tail -f /dev/ser2net
 
 
 ###	Notes
+- **NaPi boards with the Rockchip GMAC Ethernet** (`stmmac`; found on NAPI-C, other boards with this driver may be
+  affected): the TCP checksum the network card computes on transmit is now and then wrong, the peer drops the frame and every retransmission, and the connection stalls
+  (`p_ser2net_tmo` then ends it and connects again, but the data in flight are lost). Install
+  `contrib/98-napi-gmac-txcsum.rules` into `/etc/udev/rules.d/` (needs `ethtool`) and reboot (or now: `ethtool -K end0 tx off`).
+- `close()` of a device drops what was written but is still in the device (what is already in the TCP socket is still sent) (and `open()` drops the old data
+  from the network): a stale request must not reach the line of the next user. A program that writes and closes at once
+  (`printf ... > /dev/ser2net00`) may lose its last write: keep the device open until the answer has come.
 - `/dev/ser2net` is a pseudo-device with the messages of the driver (`tail -f /dev/ser2net`). Since X.00-08ECO1 it keeps at most 4096 messages
   when nobody reads it, the next ones are dropped (before, the queue was unbounded and could eat all the memory of a small board).
 - The remote end can be a RAW listener of the `mbusgw-t2r` gateway (`mode = "RAW"`): a program opens `/dev/ser2net00` (`mbpoll -m rtu`, `minicom`,
